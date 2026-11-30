@@ -61,6 +61,7 @@ import {
   generationTime,
   generationTimestamps,
   cliMain as historyCliMain,
+  parseDb,
   parseGeneration,
   parseRoot,
   scan,
@@ -1107,8 +1108,8 @@ test('ScannerTest: by_model, display-only resolution, by_conversation details, d
     assert.deepEqual([stats.hits, stats.misses], [6, 0]);
     assert.deepEqual(rC2.by_conversation, convs);
 
-    // 3. d7_tokens spanning window & CACHE_VERSION === 6
-    assert.equal(CACHE_VERSION, 6);
+    // 3. d7_tokens spanning window & CACHE_VERSION === 7
+    assert.equal(CACHE_VERSION, 7);
     const dSpan = join(dir, 'span');
     mkdirSync(dSpan);
     makeHistoryDb(join(dSpan, 'span.db'), [
@@ -2860,6 +2861,90 @@ test('AccuracyFix: stepUsageTimestamps binds gen_metadata calls by response/mess
     assert.equal(r.totals.d7.calls, 1);
     assert.equal(r.totals.d30.calls, 2);
     assert.equal(r.totals.d30.input, 1500);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AccuracyFix: quota segments attribute long calls by step completion time (no false external)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-unit-seg-endts-'));
+  try {
+    const dbPath = join(dir, 'long-claude.db');
+    const conn = new DatabaseSync(dbPath);
+    conn.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)');
+    conn.exec('CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)');
+
+    const cyStart = Date.UTC(2026, 10, 24, 1, 0, 0);
+    const t1 = cyStart + 30 * 60_000;
+    const t2 = t1 + 6 * 60_000;
+    const t3 = t2 + 30 * 60_000;
+    const resetIso = new Date(cyStart + 7 * 86400_000).toISOString();
+
+    const s1Created = Math.floor((t1 - 10 * 60_000) / 1000);
+    const s1Finished = Math.floor((t1 - 9 * 60_000) / 1000);
+    const s2Created = Math.floor((t1 - 60_000) / 1000);
+    const s2Finished = Math.floor((t1 + 180_000) / 1000); // straddles t1: started before t1, finished inside t1..t2
+    const s3Created = Math.floor((t2 + 10 * 60_000) / 1000);
+    const s3Finished = Math.floor((t2 + 11 * 60_000) / 1000);
+
+    const rows = [
+      { id: 'resp-a', created: s1Created, finished: s1Finished, inp: 1_000_000, out: 500_000 },
+      { id: 'resp-b', created: s2Created, finished: s2Finished, inp: 1_000_000, out: 500_000 },
+      { id: 'resp-c', created: s3Created, finished: s3Finished, inp: 1_000_000, out: 500_000 },
+    ];
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i];
+      const usage = pbMsg(pbField(1, 2001), pbField(2, r.inp), pbField(3, r.out), pbField(5, 0), pbField(11, r.id));
+      conn.prepare('INSERT INTO steps VALUES (?, 15, ?)').run(
+        i,
+        pbMsg(
+          pbField(1, pbField(1, r.created)),
+          pbField(7, pbField(1, r.finished)),
+          pbField(8, pbField(1, r.finished)),
+          pbField(9, usage),
+        ),
+      );
+      conn.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+        i,
+        pbMsg(
+          pbField(1, pbMsg(pbField(4, usage), pbField(21, 'Claude Opus 5.5'))),
+          pbField(3, pbField(28, 'claude-opus-5-5-high')),
+        ),
+      );
+    }
+    conn.close();
+
+    const parsed = await parseDb(dbPath);
+    assert.equal(parsed.calls.length, 3);
+    assert.equal(parsed.calls[1].length, 7);
+    assert.equal(parsed.calls[1][0], s2Created);
+    assert.equal(parsed.calls[1][6], s2Finished);
+
+    const quotaCycles = {
+      version: 2,
+      pools: {
+        claude_gpt: [{
+          cycle_start: new Date(cyStart).toISOString(),
+          cycle_start_source: 'weekly_7d',
+          reset_time: resetIso,
+          observed_at: new Date(t3).toISOString(),
+          remaining_fraction: 0.85,
+          used_fraction: 0.15,
+          observations: [
+            { observed_at: new Date(cyStart).toISOString(), remaining_fraction: 1, used_fraction: 0 },
+            { observed_at: new Date(t1).toISOString(), remaining_fraction: 0.95, used_fraction: 0.05 },
+            { observed_at: new Date(t2).toISOString(), remaining_fraction: 0.90, used_fraction: 0.10 },
+            { observed_at: new Date(t3).toISOString(), remaining_fraction: 0.85, used_fraction: 0.15 },
+          ],
+        }],
+      },
+    };
+
+    const res = await scan([[dir, 'desktop']], { now: new Date(t3 + 60_000), quotaCycles });
+    const segs = res.weekly_cycles.claude_gpt[0].segments;
+    assert.equal(segs.length, 3);
+    assert.equal(segs.some((s) => s.kind === 'external'), false, `unexpected external segment: ${JSON.stringify(segs)}`);
+    assert.ok(segs[1].calls >= 1, `expected straddling call in segment 1, got ${JSON.stringify(segs[1])}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

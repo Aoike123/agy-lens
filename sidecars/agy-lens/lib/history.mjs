@@ -27,7 +27,7 @@ import {
 } from './pb.mjs';
 import { LONG_CONTEXT_THRESHOLD, costOf, costPartsOf, loadPricingFile, priceInfo } from './pricing.mjs';
 
-export const CACHE_VERSION = 6;
+export const CACHE_VERSION = 7;
 export const ENUM_PREFIX = 'enum:';
 
 const GEN_FIELDS = new Set([1, 3]); // chat_model, planner_config
@@ -127,9 +127,19 @@ export function firstUserText(conn) {
 // ModelUsageStats: 1 model enum, 2 input, 3 output, 5 cache_read, 7 message id,
 // 9 thinking, 11 response id.
 const USAGE_ID_FIELDS = new Set([1, 2, 3, 5, 7, 9, 11]);
-const STEP_USAGE_MD_FIELDS = new Set([1, 9, 28]); // created_at, usage, retries[].usage
+const STEP_USAGE_MD_FIELDS = new Set([1, 7, 8, 9, 28, 32]); // created_at, finished_generating_at, completed_at, usage, retries[].usage, completion stamp
 
 const usageId = (u) => u.str(11) || u.str(7);
+
+const MAX_STEP_SPAN_SEC = 6 * 3600;
+function stepEndSec(md, createdSec) {
+  for (const fn of [7, 8, 32]) {
+    const m = md.msg(fn);
+    const s = m ? m.int(1) : 0;
+    if (s >= createdSec && s - createdSec <= MAX_STEP_SPAN_SEC) return s;
+  }
+  return createdSec;
+}
 
 /**
  * Extracts exact timestamps per response/message ID from steps.metadata so
@@ -155,6 +165,30 @@ export function stepUsageTimestamps(stepRows) {
 }
 
 /**
+ * Extracts step completion timestamps per response/message ID from steps.metadata
+ * so quota segments can attribute long responses at settlement time.
+ */
+export function stepUsageEndTimestamps(stepRows) {
+  const map = new Map();
+  for (const row of stepRows) {
+    if (!row || !row.metadata) continue;
+    const md = new Msg(row.metadata, STEP_USAGE_MD_FIELDS);
+    const created = md.msg(1);
+    const sec = created ? created.int(1) : 0;
+    if (sec <= 0) continue;
+    const endSec = stepEndSec(md, sec);
+    const usages = [md.msg(9, USAGE_ID_FIELDS)];
+    for (const retry of md.msgs(28)) usages.push(retry.msg(2, USAGE_ID_FIELDS));
+    for (const u of usages) {
+      if (!u) continue;
+      const id = usageId(u);
+      if (id && !map.has(id)) map.set(id, endSec);
+    }
+  }
+  return map;
+}
+
+/**
  * Model calls recorded only in step metadata, not in gen_metadata: context
  * compaction / checkpoint summaries (CHECKPOINT steps) and their retries.
  * Records whose response id is already in gen_metadata are skipped.
@@ -168,6 +202,7 @@ export function stepOnlyUsage(stepRows, seenIds, enumModels, fallbackModel, fall
     for (const retry of md.msgs(28)) usages.push(retry.msg(2, USAGE_ID_FIELDS));
     const created = md.msg(1);
     const sec = created ? created.int(1) : 0;
+    const endSec = sec > 0 ? stepEndSec(md, sec) : 0;
     for (const u of usages) {
       if (!u) continue;
       const id = usageId(u);
@@ -183,7 +218,10 @@ export function stepOnlyUsage(stepRows, seenIds, enumModels, fallbackModel, fall
       if (enumNum > 0 && enumModels.has(enumNum)) model = enumModels.get(enumNum);
       else if (enumNum > 0) model = `${ENUM_PREFIX}${enumNum}`;
       else model = fallbackModel || 'unknown';
-      calls.push([sec > 0 ? sec : fallbackTs, model, inp, out, cache, think]);
+      const ts = sec > 0 ? sec : fallbackTs;
+      calls.push(sec > 0 && endSec > sec
+        ? [ts, model, inp, out, cache, think, endSec]
+        : [ts, model, inp, out, cache, think]);
     }
   }
   return calls;
@@ -215,6 +253,7 @@ export async function parseDb(dbPath) {
   }
 
   const idTimestamps = stepUsageTimestamps(stepRows);
+  const idEnds = stepUsageEndTimestamps(stepRows);
   const calls = [];
   const names = Object.create(null);
   const seenIds = new Set();
@@ -237,7 +276,8 @@ export async function parseDb(dbPath) {
     }
     modelCounts.set(model, (modelCounts.get(model) || 0) + 1);
     const ts = (id && idTimestamps.has(id)) ? idTimestamps.get(id) : generationTime(stamps, i, fallbackTs);
-    calls.push([ts, model, inp, out, cache, think]);
+    const endTs = (id && idEnds.has(id)) ? idEnds.get(id) : ts;
+    calls.push(endTs > ts ? [ts, model, inp, out, cache, think, endTs] : [ts, model, inp, out, cache, think]);
   }
   let mainModel = null;
   for (const [m, n] of modelCounts) {
@@ -503,7 +543,7 @@ export async function findSubagentDbs(roots, conversationId) {
 
 // Older cache versions are still read so usage from conversations Antigravity has
 // since deleted is not lost on upgrade; their live entries are re-parsed.
-const READABLE_CACHE_VERSIONS = new Set([4, 5, CACHE_VERSION]);
+const READABLE_CACHE_VERSIONS = new Set([4, 5, 6, CACHE_VERSION]);
 
 // Returns { dbs, legacy, enums }: `legacy` records which legacy cache files were imported.
 export function loadCacheFile(cachePath) {
@@ -539,7 +579,7 @@ const rowCalls = (entry) => {
 
 /**
  * Reads another history cache (older plugin builds, other installs, backups:
- * versions 3–6 share the call-row layout) and returns its entries for
+ * versions 3–7 share the call-row layout) and returns its entries for
  * conversation databases that no longer exist, as { key: entry }.
  */
 export function readLegacyCache(filePath) {
@@ -549,7 +589,7 @@ export function readLegacyCache(filePath) {
   } catch {
     return {};
   }
-  if (!data || typeof data !== 'object' || ![3, 4, 5, CACHE_VERSION].includes(data.version) || !data.dbs || typeof data.dbs !== 'object' || Array.isArray(data.dbs)) {
+  if (!data || typeof data !== 'object' || ![3, 4, 5, 6, CACHE_VERSION].includes(data.version) || !data.dbs || typeof data.dbs !== 'object' || Array.isArray(data.dbs)) {
     return {};
   }
   const out = Object.create(null);
@@ -1731,6 +1771,7 @@ export async function scan(roots, {
       // Archived rows are pre-aggregated: [.., calls, long_context].
       const n = row.length >= 8 ? row[6] : 1;
       const longCtx = row.length >= 8 ? Boolean(row[7]) : null;
+      const qts = (row.length === 7 && Number.isFinite(row[6]) && row[6] >= ts) ? row[6] : ts;
       let model = rawModel;
       if (model.startsWith(ENUM_PREFIX)) {
         const resolved = globalEnums.get(model.slice(ENUM_PREFIX.length));
@@ -1807,7 +1848,7 @@ export async function scan(roots, {
       if (poolCycles) {
         let matchedCycle = false;
         for (const cy of poolCycles) {
-          if (ts >= cy._cycleSpanStartSec && ts < cy._endSec) {
+          if (qts >= cy._cycleSpanStartSec && qts < cy._endSec) {
             matchedCycle = true;
             cy.cycle_calls += n;
             if (cost !== null) {
@@ -1815,12 +1856,12 @@ export async function scan(roots, {
               for (const w of matchedWins) cy._winCost[w] += cost;
             }
             let creditedInCycle = false;
-            const afterEvalStart = cy._evalStartInclusive ? ts >= cy._evalStartSec : ts > cy._evalStartSec;
-            if (cy.eval_used_fraction > 0 && afterEvalStart && ts <= cy._evalObsSec + 5) {
+            const afterEvalStart = cy._evalStartInclusive ? qts >= cy._evalStartSec : qts > cy._evalStartSec;
+            if (cy.eval_used_fraction > 0 && afterEvalStart && qts <= cy._evalObsSec + 5) {
               cy.observed_calls += n;
               if (!cy._dispRawSegs.length) {
                 creditedInCycle = true;
-                const mk = Math.floor(ts / 60);
+                const mk = Math.floor(qts / 60);
                 let cset = cy._evalConvs.get(mk);
                 if (!cset) {
                   cset = new Set();
@@ -1853,8 +1894,8 @@ export async function scan(roots, {
               for (let si = 0; si < cy._dispRawSegs.length; si += 1) {
                 const seg = cy._dispRawSegs[si];
                 const isLastSeg = si === cy._dispRawSegs.length - 1;
-                const afterSegStart = seg.startInclusive ? ts >= seg.startSec : ts > seg.startSec;
-                const beforeSegEnd = isLastSeg ? ts <= seg.endSec + 5 : ts <= seg.endSec;
+                const afterSegStart = seg.startInclusive ? qts >= seg.startSec : qts > seg.startSec;
+                const beforeSegEnd = isLastSeg ? qts <= seg.endSec + 5 : qts <= seg.endSec;
                 if (afterSegStart && beforeSegEnd) {
                   creditedInCycle = true;
                   seg.calls += n;
@@ -1869,7 +1910,7 @@ export async function scan(roots, {
                   } else {
                     seg.costPartial = true;
                   }
-                  const mk = Math.floor(ts / 60);
+                  const mk = Math.floor(qts / 60);
                   let cset = seg.minConvs.get(mk);
                   if (!cset) {
                     cset = new Set();
@@ -1884,7 +1925,7 @@ export async function scan(roots, {
               const lastCoveredSec = cy._dispRawSegs.length
                 ? cy._dispRawSegs[cy._dispRawSegs.length - 1].endSec
                 : cy._evalObsSec;
-              if ((!cy._dispRawSegs.length && !(cy.eval_used_fraction > 0)) || ts > lastCoveredSec || ts > cy._evalObsSec + 5) {
+              if ((!cy._dispRawSegs.length && !(cy.eval_used_fraction > 0)) || qts > lastCoveredSec || qts > cy._evalObsSec + 5) {
                 for (const w of matchedWins) cy._winTailCost[w] += cost;
                 addConvModelTuple(cy._tailConvModelParts, conv.id, model, parts, cost);
                 addModelWinTuple(cy._tailModelWinParts, model, matchedWins, parts, cost);
@@ -1898,8 +1939,8 @@ export async function scan(roots, {
               for (let si = 0; si < cy._segments.length; si += 1) {
                 const seg = cy._segments[si];
                 const isLastSeg = si === cy._segments.length - 1;
-                const afterSegStart = seg.startInclusive ? ts >= seg.startSec : ts > seg.startSec;
-                const beforeSegEnd = isLastSeg ? ts <= seg.endSec + 5 : ts <= seg.endSec;
+                const afterSegStart = seg.startInclusive ? qts >= seg.startSec : qts > seg.startSec;
+                const beforeSegEnd = isLastSeg ? qts <= seg.endSec + 5 : qts <= seg.endSec;
                 if (afterSegStart && beforeSegEnd) {
                   seg.calls += n;
                   if (parts !== null) {
@@ -1925,7 +1966,7 @@ export async function scan(roots, {
         if (!matchedCycle && parts !== null && cost > 0) {
           let g = poolCycles.length;
           for (let ci = 0; ci < poolCycles.length; ci += 1) {
-            if (ts >= poolCycles[ci]._endSec) {
+            if (qts >= poolCycles[ci]._endSec) {
               g = ci;
               break;
             }

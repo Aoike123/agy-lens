@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.8.2] - 2026-11-30
+
+### Fixed
+
+- **Weekly cycle drill-down falsely flagging "Other device" usage** (`sidecars/agy-lens/lib/history.mjs`): quota display/calibration segments now attribute each model call by its step completion time (step metadata fields 7/8/32) instead of its request start time, so long Claude/GPT responses that finish after a quota poll no longer leave a zero-call segment misclassified as `external`. Call rows gain an optional 7th element (completion ts); calendar windows still use the start time. `CACHE_VERSION` bumped to `7` (v4–v6 caches stay readable and are re-parsed).
+
 ## [2.8.1] - 2026-11-27
 
 ### Added
