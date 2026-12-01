@@ -1137,20 +1137,22 @@ export function relinkPoolCycles(list) {
     const curStartMs = cur.cycle_start ? Date.parse(cur.cycle_start) : NaN;
     const curObsMs = Date.parse(cur.observed_at);
     const rawEndMs = cur.ended_at ? Date.parse(cur.ended_at) : NaN;
-    const validExistingEnd = Number.isFinite(rawEndMs)
-      && rawEndMs < curResetMs - RESET_MATCH_TOLERANCE_MS
-      && (!Number.isFinite(curStartMs) || rawEndMs > curStartMs)
-      && rawEndMs >= curObsMs - RESET_MATCH_TOLERANCE_MS;
+    const isValidBoundary = (ms) => (
+      Number.isFinite(ms)
+      && ms < curResetMs - RESET_MATCH_TOLERANCE_MS
+      && (!Number.isFinite(curStartMs) || ms > curStartMs)
+      && ms >= curObsMs - RESET_MATCH_TOLERANCE_MS
+    );
+    const validExistingEnd = isValidBoundary(rawEndMs);
     let effEndMs = validExistingEnd ? rawEndMs : NaN;
     if (i < asc.length - 1) {
       const next = asc[i + 1];
-      const nextBoundaryMs = next.cycle_start ? Date.parse(next.cycle_start) : Date.parse(next.first_seen_at);
-      if (
-        Number.isFinite(nextBoundaryMs)
-        && nextBoundaryMs < curResetMs - RESET_MATCH_TOLERANCE_MS
-        && (!Number.isFinite(curStartMs) || nextBoundaryMs > curStartMs)
-        && nextBoundaryMs >= curObsMs - RESET_MATCH_TOLERANCE_MS
-      ) {
+      const nextStartMs = next.cycle_start ? Date.parse(next.cycle_start) : NaN;
+      const nextFirstMs = Date.parse(next.first_seen_at);
+      const nextBoundaryMs = isValidBoundary(nextStartMs)
+        ? nextStartMs
+        : (isValidBoundary(nextFirstMs) ? nextFirstMs : NaN);
+      if (Number.isFinite(nextBoundaryMs)) {
         effEndMs = Number.isFinite(effEndMs) ? Math.min(effEndMs, nextBoundaryMs) : nextBoundaryMs;
       }
     }

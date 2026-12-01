@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.8.7] - 2026-12-01
+
+### Fixed
+
+- **Early-reset cycle truncation across LS cache lag & non-full `100%` quota rounding** (`sidecars/agy-lens/lib/quota.mjs`, `sidecars/agy-lens/lib/history.mjs`, `sidecars/agy-lens/web/format.js`): `relinkPoolCycles` Pass 3 and `prepareQuotaCycles` now fall back from an inferred `next.cycle_start` to `next.first_seen_at` when LS cache lag or clock skew leaves `next.cycle_start < cur.observed_at - 120s`, ensuring superseded weekly cycles record `ended_at` cleanly instead of overlapping the replacement cycle's `cycle_cost_usd` and tail estimation; `pctText` now renders `99% < p < 100%` with 1 decimal capped at `99.9%` (never rounding partial usage up to `100%`) and `0 < p < 0.1%` as `<0.1%` so tiny in-flight reservation rebounds no longer look like a fresh reset.
+
 ## [2.8.6] - 2026-12-01
 
 ### Fixed

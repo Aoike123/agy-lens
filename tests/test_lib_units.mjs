@@ -5071,6 +5071,54 @@ test('Quota UI: freshly reset finite limits stay limited, omit no-reset/unlimite
   assert.ok(valSameResetEn.includes('Full ≈ $45.63'));
 });
 
+test('QuotaCycles: LS cache lag closes the old cycle at the replacement first sighting', async () => {
+  const { normalizeQuotaCycles } = await import('../sidecars/agy-lens/lib/quota.mjs');
+  const { prepareQuotaCycles } = await import('../sidecars/agy-lens/lib/history.mjs');
+  const cur = {
+    cycle_start: '2026-11-24T01:07:29.000Z',
+    cycle_start_source: 'weekly_7d',
+    reset_time: '2026-12-01T01:07:29.000Z',
+    first_seen_at: '2026-11-24T02:00:00.000Z',
+    observed_at: '2026-11-26T07:12:46.000Z',
+    remaining_fraction: 0.5,
+  };
+  const next = {
+    cycle_start: '2026-11-26T07:01:48.000Z',
+    cycle_start_source: 'weekly_7d',
+    reset_time: '2026-12-03T07:01:48.000Z',
+    first_seen_at: '2026-11-26T07:17:49.000Z',
+    observed_at: '2026-11-26T08:00:00.000Z',
+    remaining_fraction: 0.9,
+  };
+  const raw = { pools: { claude_gpt: [cur, next] } };
+  const normalized = normalizeQuotaCycles(raw);
+  const [replacement, closed] = normalized.pools.claude_gpt;
+  assert.equal(replacement.cycle_start, next.cycle_start);
+  assert.equal(closed.ended_at, next.first_seen_at);
+  assert.equal(closed.cycle_duration_ms, Date.parse(next.first_seen_at) - Date.parse(cur.cycle_start));
+  assert.deepEqual(normalizeQuotaCycles(normalized), normalized);
+  const [preparedNext, preparedCur] = prepareQuotaCycles(raw).get('claude_gpt');
+  assert.equal(preparedNext.cycle_start, replacement.cycle_start);
+  assert.equal(preparedCur.ended_at, closed.ended_at);
+  assert.equal(preparedCur.cycle_duration_ms, closed.cycle_duration_ms);
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-unit-cache-lag-'));
+  try {
+    const model = 'claude-opus-4-6';
+    makeHistoryDb(join(dir, 'c.db'), [
+      { ts: Date.parse(cur.observed_at) / 1000 - 3600, model, input: 100_000, output: 100_000, cache: 0 },
+      { ts: Date.parse(next.first_seen_at) / 1000 + 1, model, input: 500_000, output: 500_000, cache: 0 },
+    ]);
+    const result = await scan([[dir, 'desktop']], { now: new Date(next.observed_at), quotaCycles: raw });
+    const [newCycle, oldCycle] = result.weekly_cycles.claude_gpt;
+    assert.equal(oldCycle.cycle_cost_usd, roundN(callCostInfo(model, 100_000, 100_000, 0)[0], 4));
+    assert.equal(newCycle.cycle_cost_usd, roundN(callCostInfo(model, 500_000, 500_000, 0)[0], 4));
+    assert.equal(result.period_quota.d7.claude_gpt.tail_est_pct, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('QuotaCycles: early reset to 100% without reset_time closes active cycle, avoids false prev_reset link, and updates history chart', async () => {
   const { mergeQuotaObservation, normalizeQuotaCycles, WEEK_MS } = await import('../sidecars/agy-lens/lib/quota.mjs');
   const { renderQuotaHtml } = await import('../sidecars/agy-lens/web/views/quota.js');

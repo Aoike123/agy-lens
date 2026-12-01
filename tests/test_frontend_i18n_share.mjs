@@ -430,7 +430,6 @@ test('i18n.js, format.js, and buildShareCardSvg have zero browser global referen
   assert.equal(formatMod.fmtUsd(12.345), '$12.35');
   assert.equal(formatMod.fmtCost(0.002, { estimated: true }), '≈<$0.01');
   assert.equal(formatMod.esc('<a&"b\'>'), '&lt;a&amp;&quot;b&#39;&gt;');
-  assert.equal(formatMod.pctText(0.045), '4.5%');
   assert.equal(formatMod.inferPool('claude-sonnet-4-6'), 'claude_gpt');
   assert.equal(formatMod.inferPool('Orchestrator (Opus)'), 'claude_gpt');
   assert.equal(formatMod.inferPool('orchestrator-claude-opus-5-5'), 'claude_gpt');
@@ -443,6 +442,39 @@ test('i18n.js, format.js, and buildShareCardSvg have zero browser global referen
   assert.equal(formatMod.fmtDuration(-5), '0s');
   assert.equal(formatMod.fmtDuration(0), '0s');
   assert.equal(formatMod.fmtDuration(65000), '1m 5s');
+});
+
+test('Quota percentages distinguish partial usage from full and empty limits', async () => {
+  for (const [fraction, remaining, used] of [
+    [1, '100%', '0%'],
+    [0.9999995, '100%', '0%'],
+    [0.9998, '99.9%', '<0.1%'],
+    [0.9994674, '99.9%', '<0.1%'],
+    [0.9950643, '99.5%', '0.5%'],
+    [0.9936974, '99.4%', '0.6%'],
+    [0.9903555, '99%', '1%'],
+    [0.99, '99%', '1%'],
+    [0.5, '50%', '50%'],
+    [0.045, '4.5%', '96%'],
+    [0.0005, '<0.1%', '99.9%'],
+    [0, '0%', '100%'],
+  ]) {
+    assert.equal(formatMod.pctText(fraction), remaining);
+    assert.equal(formatMod.pctText(1 - fraction), used);
+  }
+  assert.equal(formatMod.pctText(null), '—');
+
+  const { renderQuotaHtml } = await import('../sidecars/agy-lens/web/views/quota.js');
+  const limit = { kind: 'weekly', remaining_fraction: 0.9950643, reset_time: '2026-12-03T07:01:48Z' };
+  const html = renderQuotaHtml({
+    data: { pools: [{ id: 'gemini', category: 'gemini', limits: [limit], models: [], families: [] }] },
+    openKeys: new Set(),
+    t: createTranslator('en'),
+    lang: 'en',
+  });
+  assert.match(html, /class="limit-pct num">99\.5%/);
+  assert.match(html, /0\.5%/);
+  assert.doesNotMatch(html, /100%/);
 });
 
 // --- 4. buildShareCardSvg pure Node tests & adversarial sanitization ---------

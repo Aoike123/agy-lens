@@ -1293,14 +1293,19 @@ export function prepareQuotaCycles(quotaCycles) {
           effEndMs = cy._rawEndedAtMs;
         } else if (i > 0) {
           const newer = out[i - 1];
-          const newerBoundMs = newer._startSec !== null ? newer._startSec * 1000 : Date.parse(newer.first_seen_at);
+          const newerStartMs = newer._startSec !== null ? newer._startSec * 1000 : NaN;
+          const newerFirstMs = Date.parse(newer.first_seen_at);
           const cyObsMs = Date.parse(cy.observed_at);
-          if (
-            Number.isFinite(newerBoundMs)
-            && newerBoundMs < effEndMs - 120_000
-            && (cy._startSec === null || newerBoundMs > cy._startSec * 1000)
-            && newerBoundMs >= cyObsMs - 120_000
-          ) {
+          const isValidBoundary = (ms) => (
+            Number.isFinite(ms)
+            && ms < effEndMs - 120_000
+            && (cy._startSec === null || ms > cy._startSec * 1000)
+            && ms >= cyObsMs - 120_000
+          );
+          const newerBoundMs = isValidBoundary(newerStartMs)
+            ? newerStartMs
+            : (isValidBoundary(newerFirstMs) ? newerFirstMs : NaN);
+          if (Number.isFinite(newerBoundMs)) {
             effEndMs = newerBoundMs;
           }
         }

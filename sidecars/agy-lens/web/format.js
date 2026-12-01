@@ -303,8 +303,15 @@ export const levelOf = (f) => (f == null ? 'unknown' : f < 0.05 ? 'crit' : f < 0
 export const pctText = (f) => {
   if (f == null) return '—';
   const p = f * 100;
-  if (p > 0 && p < 10) {
+  if (p <= 1e-4) return '0%';
+  if (p >= 100 - 1e-4 && p <= 100 + 1e-4) return '100%';
+  if (p < 0.1) return '<0.1%';
+  if (p < 10) {
     const s = p.toFixed(1);
+    return `${s.endsWith('.0') ? s.slice(0, -2) : s}%`;
+  }
+  if (p > 99 && p < 100) {
+    const s = Math.min(99.9, Math.round(p * 10) / 10).toFixed(1);
     return `${s.endsWith('.0') ? s.slice(0, -2) : s}%`;
   }
   return `${Math.round(p)}%`;
