@@ -863,6 +863,28 @@ test('splitPath escapes regex metacharacters in conversationId safely', () => {
   );
 });
 
+test('renderOverviewHtml merges session model rows before deciding whether to show the list', () => {
+  const aliases = [
+    { model: 'neon', display_name: 'Gemini Neon', input: 100, output: 10, calls: 2 },
+    { model: 'neon-xhigh', display_name: 'Gemini Neon', input: 200, output: 20, calls: 3 },
+  ];
+  const render = by_model => renderOverviewHtml({
+    session: { calls: by_model.reduce((n, m) => n + m.calls, 0), by_model },
+    categories: [],
+  }, { t: createTranslator('en'), openKeys: new Set() });
+  assert.doesNotMatch(render(aliases), /<ul class="mini"|>Gemini Neon</);
+
+  const other = { model: 'other', display_name: 'Other', input: 10, calls: 1 };
+  for (const priced of [false, true]) {
+    const rows = priced ? aliases.map((m, i) => ({ ...m, est_cost_usd: i + 1 })) : aliases;
+    const html = render([...rows, other]);
+    assert.equal(html.match(/>Gemini Neon</g)?.length, 1);
+    const detail = priced ? '$3.00' : '5 calls';
+    assert.ok(html.includes(`title="neon, neon-xhigh">Gemini Neon</span><span class="num dim">330 · ${detail}</span>`));
+    assert.match(html, /title="other">Other</);
+  }
+});
+
 test('renderOverviewHtml assigns distinct spd data-key values for main vs subagent on the same model', () => {
   const html = renderOverviewHtml({
     model: 'Gemini 2.5 Pro',

@@ -18,6 +18,7 @@ import {
   HISTORY_STALE_MS,
   isNum,
   knownQuotaPools,
+  mergeModels,
   newTok,
   num,
   poolNameDict,
@@ -273,11 +274,12 @@ function sessionHtml(r, { historyData, conversationId = '', t, lang }) {
       }).join('')}</ul></div>`;
     }
   }
-  const models = Array.isArray(s.by_model) && s.by_model.length > 1
-    ? `<ul class="mini" style="margin-top:12px">${s.by_model.map((m) => {
-      const mc = fmtCost(m.est_cost_usd, { estimated: !!m.cost_estimated });
-      return `<li><span class="ellipsis" title="${esc(m.model || '')}">${esc(m.display_name || m.model || '?')}</span>`
-        + `<span class="num dim">${fmtTok(num(m.input) + num(m.output))}${mc ? ` · ${esc(mc)}` : ` · ${esc(t('calls', fmtInt(m.calls, lang)))}`}</span></li>`;
+  const mergedModels = mergeModels(s.by_model);
+  const models = mergedModels.length > 1
+    ? `<ul class="mini" style="margin-top:12px">${mergedModels.map((m) => {
+      const mc = fmtCost(m.est_cost_usd, { estimated: m.cost_estimated, partial: m.cost_partial && isNum(m.est_cost_usd) });
+      return `<li><span class="ellipsis" title="${esc(m.ids.join(', ') || m.name)}">${esc(m.name)}</span>`
+        + `<span class="num dim">${fmtTok(newTok(m))}${mc ? ` · ${esc(mc)}` : ` · ${esc(t('calls', fmtInt(m.calls, lang)))}`}</span></li>`;
     }).join('')}</ul>`
     : '';
   const rightBits = [];

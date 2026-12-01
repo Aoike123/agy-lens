@@ -766,6 +766,54 @@ test('ReportTest: speed aggregation, null speed, >50 gen session, mtime fallback
   }
 });
 
+test('SpeedTest: aliases share timing samples before outlier filtering', () => {
+  const display = 'Gemini 4 Neon (XHigh)';
+  const plannerModel = 'gemini-4-neon-xhigh';
+  const responseModel = 'gemini-4-neon';
+  const gens = [
+    speedGen({ output: 5, ttft: pbDuration(4), plannerModel: ' ', responseModel: ` ${responseModel} `, display }),
+    speedGen({ output: 400, streaming: pbDuration(1), ttft: pbDuration(2), responseModel }),
+    speedGen({ output: 60, streaming: pbDuration(2), ttft: pbDuration(1), plannerModel: ` ${plannerModel} `, display: ' Gemini  4 Neon (XHigh) ' }),
+    speedGen({ output: 40, streaming: pbDuration(2), ttft: pbDuration(1), plannerModel, display }),
+  ];
+  const { by_model } = collectSpeed(gens);
+  assert.equal(by_model.length, 1);
+  const [row] = by_model;
+  assert.deepEqual([row.model, row.display_name, row.calls, row.output_tokens], [plannerModel, display, 4, 505]);
+  assert.deepEqual([row.avg_ttft_sec, row.avg_streaming_tps, row.median_streaming_tps, row.avg_e2e_tps], [2, 25, 25, 38.8]);
+  assert.equal(row.latest.output_tokens, 5);
+  assert.equal(row.latest.buffered, true);
+  assert.deepEqual(row.recent.map(r => [r.output_tokens, r.streaming_tps]), [[40, 20], [60, 30], [400, null], [5, null]]);
+  for (const item of [row, row.latest, ...row.recent]) {
+    assert.ok(Object.keys(item).every(k => !k.startsWith('_')));
+  }
+});
+
+test('SpeedTest: per-call labels distinguish efforts on a shared response model', () => {
+  const displays = ['Gemini 4 Neon (XHigh)', 'Gemini 4 Neon (High)'];
+  const gens = displays.map(display => speedGen({ responseModel: 'neon', display, ttft: pbDuration(1) }));
+  assert.deepEqual(collectSpeed(gens).by_model.map(r => [r.display_name, r.calls]), displays.map(d => [d, 1]));
+});
+
+test('SpeedTest: catalog aliases merge with literal and display-only generations in reports', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-speed-catalog-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'conv.db');
+  const catalogPath = join(dir, 'catalog.json');
+  const display = 'Gemini 4 Neon (XHigh)';
+  const catalog = { neon: { displayName: ' Gemini 4  Neon (XHigh) ' } };
+  writeFileSync(catalogPath, JSON.stringify(catalog));
+  const db = createConvDb(dbPath);
+  addBasicSteps(db);
+  for (const [model, responseModel, displayName] of [['', 'neon', ''], ['', display, ''], ['', '', display]]) {
+    db.generation({ model, responseModel, displayName, timing: pbTiming(pbDuration(1)) });
+  }
+  db.close();
+  const direct = collectSpeed(await loadGenerations(dbPath), catalog);
+  assert.deepEqual(direct.by_model.map(r => [r.model, r.display_name, r.calls]), [['neon', display, 3]]);
+  assert.deepEqual((await buildReport({ dbPath, modelCatalogPath: catalogPath })).speed, direct);
+});
+
 test('SpeedTest: duration decoding, invalid boundaries, parseGenerationSpeed, collectSpeed & loadGenerations', async () => {
   // Duration decoding & boundaries
   assert.equal(pbDurationSec(new Msg(pbDuration(3, 250_000_000))), 3.25);

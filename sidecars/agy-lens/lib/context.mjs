@@ -893,46 +893,59 @@ function speedAggregate(entries) {
 
 export function genModel(gen) {
   const chat = gen !== null ? gen.msg(1) : null;
-  const display = chat !== null ? chat.str(21) : '';
-  let model = modelId(gen) || (chat !== null ? chat.str(19) : '');
+  const display = chat !== null ? chat.str(21).trim() : '';
+  let model = modelId(gen).trim() || (chat !== null ? chat.str(19).trim() : '');
   if (!model) model = display ? DISPLAY_PREFIX + display : 'unknown';
   return [model, display];
 }
 
-export function collectSpeed(gens) {
+export function collectSpeed(gens, catalog = null) {
   const names = new Map();
+  const catalogNames = new Map();
+  const knownDisplays = new Set();
   const entries = [];
   for (const g of gens) {
     const e = parseGenerationSpeed(g);
     if (e === null) continue;
-    const [model, display] = genModel(g);
-    if (display && !model.startsWith(DISPLAY_PREFIX) && !names.has(model)) {
-      names.set(model, display);
+    const [model, rawDisplay] = genModel(g);
+    const display = rawDisplay.replace(/\s+/g, ' ');
+    if (display) knownDisplays.add(display);
+    if (!model.startsWith(DISPLAY_PREFIX)) {
+      if (display && !names.has(model)) names.set(model, display);
+      if (catalog && !catalogNames.has(model)) {
+        const label = catalogDisplay(model, catalog)?.replace(/\s+/g, ' ');
+        catalogNames.set(model, label);
+        if (label) knownDisplays.add(label);
+      }
     }
     e._model = model;
     e._display = display;
+    e._planner = Boolean(modelId(g).trim());
     entries.push(e);
   }
   if (!entries.length) return null;
 
-  const byDisplay = new Map();
-  for (const mid of Array.from(names.keys()).sort(cmpCode)) {
-    const disp = names.get(mid);
-    if (!byDisplay.has(disp)) byDisplay.set(disp, mid);
+  for (const [model, label] of catalogNames) {
+    if (label && !names.has(model)) names.set(model, label);
   }
 
   const groups = new Map();
   for (const e of entries) {
-    let model = e._model;
-    if (model.startsWith(DISPLAY_PREFIX)) {
-      model = byDisplay.has(e._display) ? byDisplay.get(e._display) : e._display;
+    const model = e._model;
+    const displayOnly = model.startsWith(DISPLAY_PREFIX);
+    const literal = model.replace(/\s+/g, ' ');
+    const disp = displayOnly ? e._display
+      : e._display || names.get(model) || (knownDisplays.has(literal) ? literal : '');
+    const key = disp ? `d:${disp}` : `m:${model}`;
+    if (!groups.has(key)) groups.set(key, { disp, entries: [], ids: new Map() });
+    const group = groups.get(key);
+    group.entries.push(e);
+    if (!displayOnly) {
+      if (!group.ids.has(model)) group.ids.set(model, { model, literal: literal === disp, planner: false, calls: 0 });
+      const id = group.ids.get(model);
+      id.planner ||= e._planner;
+      id.calls += 1;
     }
-    let arr = groups.get(model);
-    if (!arr) {
-      arr = [];
-      groups.set(model, arr);
-    }
-    arr.push(e);
   }
 
   const agg = speedAggregate(entries);
@@ -948,10 +961,10 @@ export function collectSpeed(gens) {
     by_model: [],
   };
 
-  for (const [model, es] of groups.entries()) {
-    const a = speedAggregate(es);
-    const disp = names.get(model) || es.find((e) => e._display)?._display || null;
-    out.by_model.push({ model, display_name: disp, ...a });
+  for (const { disp, entries: es, ids } of groups.values()) {
+    const [best] = Array.from(ids.values()).sort((a, b) =>
+      a.literal - b.literal || b.planner - a.planner || b.calls - a.calls || cmpCode(a.model, b.model));
+    out.by_model.push({ model: best?.model ?? disp, display_name: disp || null, ...speedAggregate(es) });
   }
   return out;
 }
@@ -1236,7 +1249,7 @@ export async function buildReport({
   const model = catEntry.displayName || modelName(gen);
   const ws = workspace && String(workspace).startsWith('file:') ? workspacePath(workspace) : (workspace || null);
   const systemFiles = detectSystemFiles(homedir(), ws, appDir, effectiveGemini);
-  const speed = collectSpeed(await loadGenerations(p));
+  const speed = collectSpeed(await loadGenerations(p), catalog);
   const session = await collectSession(p, { pricingFile, modelCatalogPath, subagentDbPaths, archivedSubagents, enumMap });
 
   const categories = [];

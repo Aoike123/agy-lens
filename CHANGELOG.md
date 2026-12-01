@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.8.6] - 2026-12-01
+
+### Fixed
+
+- **Duplicate model rows in Overview Output Speed & This conversation** (`sidecars/agy-lens/lib/context.mjs`, `sidecars/agy-lens/web/views/overview.js`): `collectSpeed` now normalizes display names (trimming/collapsing whitespace and consulting the live model catalog via `buildReport`) and merges generations whose raw model IDs differ (e.g. `planner_config.model_name` vs `chat_model.response_model` fallback, aliases, or literal display-name strings) before computing streaming speed, outlier filtering, TTFT, and recent bars — while keeping distinct explicit effort labels on a shared response model separate; Overview's `sessionHtml` now reuses `mergeModels(s.by_model)` so single-model alias splits no longer duplicate rows.
+
 ## [2.8.5] - 2026-12-01
 
 ### Fixed
