@@ -19,6 +19,7 @@ import { buildModelCatalog, writeModelCatalog } from './lib/catalog.mjs';
 import { buildReport, workspacePath } from './lib/context.mjs';
 import { defaultRoots, findLegacyHistoryCaches, findSubagentSources, scan as scanHistoryNative } from './lib/history.mjs';
 import { defaultDataDir, defaultGeminiDir, fileStamp, hasNodeSqlite } from './lib/pb.mjs';
+import { vaultDir } from './lib/vault.mjs';
 import {
   loadPricingFile,
   parseLiteLLMPricing,
@@ -325,6 +326,8 @@ async function scanHistory(quotaCycles = null) {
   const modelCatalogPath = existsSync(CATALOG_PATH) ? CATALOG_PATH : null;
   return await scanHistoryNative(defaultRoots(defaultGeminiDir()), {
     cachePath: HISTORY_CACHE_PATH,
+    vaultPath: join(vaultDir(DATA_DIR), 'usage-ledger.json'),
+    cycleSnapshotsPath: join(vaultDir(DATA_DIR), 'cycle-snapshots.json'),
     pricingFile,
     modelCatalogPath,
     quotaCycles,

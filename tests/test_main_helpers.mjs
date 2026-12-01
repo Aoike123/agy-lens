@@ -481,6 +481,51 @@ test('parseQuota merges RetrieveUserQuotaSummary limits and exposes top-level we
   assert.equal(without.pools[0].limits[0].inferred, true);
 });
 
+test('parseQuota filters visible and hidden pool members by exact summary names', () => {
+  const models = {
+    models: {
+      ...MODELS.response.models,
+      'gemini-4-argon-high': { displayName: 'Gemini 4 Argon (High)', quotaInfo: G },
+      'gemini-2.5-flash': { displayName: 'Gemini 2.5 Flash', quotaInfo: G },
+      'gemini-4-neon-high': { displayName: 'Neon High', quotaInfo: G },
+      'gemini-4-prefix': { displayName: 'Gemini 4', quotaInfo: G },
+    },
+    groupedModels: STATUS.userStatus.cascadeModelConfigData.groupedModels,
+    agentModelSorts: [{ groups: [{ modelIds: ['gemini-4-neon-high', 'gemini-4-prefix', 'claude-opus-5-5-high'] }] }],
+  };
+  const summary = { groups: [
+    { description: 'Models within this group: Gemini 4 Neon, Orchestrator (Neon)', buckets: [{ bucketId: 'gemini-5h', ...G }] },
+    { description: 'Models within this group: Claude Opus 5.5', buckets: [{ bucketId: '3p-5h', ...C }] },
+  ] };
+  const { pools } = parseQuota(null, models, NOW, summary);
+  const ids = pools.flatMap((p) => [...p.models, ...p.hidden_models].map((m) => m.id));
+  for (const id of ['gemini-4-argon-high', 'gemini-2.5-flash', 'gpt-oss-120b-medium', 'gemini-4-prefix']) {
+    assert.ok(!ids.includes(id), id);
+  }
+  const gemini = pools.find((p) => p.category === 'gemini');
+  assert.deepEqual(gemini.models.map((m) => m.id), ['gemini-4-neon-high']);
+  assert.deepEqual(gemini.families.map((f) => f.id), ['gemini-4-neon']);
+  assert.ok(gemini.hidden_models.some((m) => m.id === 'gemini-pro-orchestrator-neon'));
+  const claude = pools.find((p) => p.category === 'claude_gpt');
+  assert.deepEqual(claude.models.map((m) => m.id), ['claude-opus-5-5-high']);
+  assert.equal(claude.label, 'Claude models');
+  assert.equal(claude.label_zh, 'Claude 模型');
+});
+
+test('parseQuota preserves pool members for unparsed descriptions or when all picker models would be lost', () => {
+  const buckets = [{ bucketId: 'gemini-5h', ...G }];
+  const baseline = parseQuota(STATUS, MODELS, NOW, { groups: [{ buckets }] });
+  const localized = { groups: [{ description: '本组模型：Gemini 4 Neon', buckets }] };
+  assert.equal(Object.hasOwn(parseQuotaSummary(localized, NOW).byCategory.gemini, 'members'), false);
+  const result = parseQuota(STATUS, MODELS, NOW, localized);
+  assert.deepEqual(result, baseline);
+  assert.ok(result.pools.find((p) => p.category === 'gemini').hidden_models.some((m) => m.id === 'gemini-2.5-flash'));
+
+  const hiddenOnly = { groups: [{ description: 'Models within this group: Gemini 3.5 Flash Lite..., , GEMINI 3.5 FLASH LITE.', buckets }] };
+  assert.deepEqual(parseQuotaSummary(hiddenOnly, NOW).byCategory.gemini.members, ['gemini 3.5 flash lite']);
+  assert.deepEqual(parseQuota(STATUS, MODELS, NOW, hiddenOnly), baseline);
+});
+
 test('parseQuota hides models dropped from agentModelSorts, falls back to clientModelSorts, and orders family levels by server metadata', () => {
   const status = {
     userStatus: {

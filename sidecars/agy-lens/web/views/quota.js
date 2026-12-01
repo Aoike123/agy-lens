@@ -628,7 +628,7 @@ function cycleBarRows(cols) {
 function cycleBarChart(list, endDay, period, t, lang, pk = '', drillEntry = null, liveWeekly = null) {
   let source = list;
   if (period === 'month') {
-    const minDay = new Date(endDay.getFullYear(), endDay.getMonth(), 1);
+    const minDay = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - 29);
     source = list.filter((cy) => cycleOverlapsRange(cy, minDay, endDay));
   } else if (period === 'm3') {
     const minDay = new Date(endDay.getFullYear(), endDay.getMonth() - 3, endDay.getDate() + 1);
@@ -834,8 +834,8 @@ export function poolHtml(p, {
   lang,
 }) {
   const limits = poolLimits(p, lang);
-  const localizedCat = p.category && p.category !== 'other' ? t('categoriesQuota')[p.category] : '';
-  const label = localizedCat || (lang === 'zh' ? p.label_zh : p.label) || p.label || (p.category === 'other' ? t('categoriesQuota').other : '') || p.id || '?';
+  const localizedCat = p.category && p.category !== 'other' && p.category !== 'claude_gpt' ? t('categoriesQuota')[p.category] : '';
+  const label = localizedCat || (lang === 'zh' ? p.label_zh : p.label) || p.label || (p.category ? t('categoriesQuota')[p.category] : '') || p.id || '?';
   const tag = (m) => `<span class="tag" title="${esc(m.id)}">${esc(m.name)}${m.levels.length ? `<span class="dim">${esc(m.levels.join(' · '))}</span>` : ''}</span>`;
   const families = dedupeModels(p.families);
   const shownList = families.length ? families : dedupeModels(p.models);

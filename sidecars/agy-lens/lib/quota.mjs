@@ -18,6 +18,7 @@ import {
   writeModelCatalog,
 } from './catalog.mjs';
 import { defaultDataDir, roundN, writeJsonAtomic } from './pb.mjs';
+import { readJsonDurable, writeJsonDurable } from './vault.mjs';
 
 export const LS_METADATA = { ideName: 'antigravity', extensionName: 'antigravity' };
 
@@ -432,6 +433,12 @@ export function parseQuotaSummary(summaryResp, now = Date.now()) {
       const label = isCustom && groupName ? groupName : (known ? known[0] : SUMMARY_POOL_LABELS.other[0]);
       const label_zh = isCustom && groupName ? groupName : (known ? known[1] : SUMMARY_POOL_LABELS.other[1]);
       byCategory[category] = { category, label, label_zh, ...(groupDesc ? { description: groupDesc } : {}), limits: [] };
+      const match = groupDesc.match(/models within this group\s*:\s*(.+)$/i);
+      if (match) {
+        const names = match[1].split(',').map((name) => name.trim().replace(/\.+$/, '').trimEnd().toLowerCase());
+        const members = [...new Set(names.filter(Boolean))];
+        if (members.length) byCategory[category].members = members;
+      }
     }
     byCategory[category].limits = mergeLimitLists(byCategory[category].limits, [limit]);
   }
@@ -495,13 +502,14 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
   const summaryDescEntries = Object.entries(summary.byCategory)
     .filter(([, e]) => e && typeof e.description === 'string' && e.description.trim())
     .map(([cat, e]) => [cat, e.description.toLowerCase()]);
+  const memberNames = (m) => [
+    familyOf(fams, m.id)?.f?.display_name,
+    splitParenVariant(m.display_name)?.base,
+    m.display_name,
+  ].filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim().toLowerCase());
   const modelDescCat = (m) => {
     if (isTabModel(m) || !summaryDescEntries.length) return null;
-    const fam = familyOf(fams, m.id);
-    const pv = splitParenVariant(m.display_name);
-    const names = [fam?.f?.display_name, pv?.base, m.display_name]
-      .filter((s) => typeof s === 'string' && s.trim())
-      .map((s) => s.trim().toLowerCase());
+    const names = memberNames(m);
     if (!names.length) return null;
     const matches = summaryDescEntries
       .filter(([, desc]) => names.some((n) => desc.includes(n)))
@@ -571,7 +579,14 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
   const usedIds = new Map();
   const provRank = (x) => { const i = PROVIDER_ORDER.indexOf(x); return i < 0 ? 999 : i; };
   const pools = [...groups.values()].map((g) => {
-    const members = g.members.slice().sort((a, b) => rank(a) - rank(b) || (a.display_name || a.id).localeCompare(b.display_name || b.id));
+    const allowedList = g.summaryCat ? summary.byCategory[g.summaryCat]?.members : null;
+    const allowed = Array.isArray(allowedList) && allowedList.length ? new Set(allowedList) : null;
+    const inGroup = (m) => !allowed || memberNames(m).some((n) => allowed.has(n));
+    let poolMembers = g.members.filter(inGroup);
+    if (allowed && !poolMembers.some(isVisible) && g.members.some(isVisible)) {
+      poolMembers = g.members;
+    }
+    const members = poolMembers.slice().sort((a, b) => rank(a) - rank(b) || (a.display_name || a.id).localeCompare(b.display_name || b.id));
     const shown = members.filter(isVisible);
     const models = dedupeByName(shown);
     const hidden_models = dedupeByName(members.filter((m) => !isVisible(m)), new Set(models.map((m) => m.display_name)));
@@ -678,6 +693,10 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
           label_zh = `${names.join(' / ')} 模型`;
           slug = names.join('_').toLowerCase().replace(/[^a-z0-9_]/g, '');
         }
+      } else if (!members.length) {
+        slug = g.summaryCat || 'other';
+        label = summary.byCategory[slug]?.label || SUMMARY_POOL_LABELS.other[0];
+        label_zh = summary.byCategory[slug]?.label_zh || SUMMARY_POOL_LABELS.other[1];
       } else {
         const list = models.length ? models : hidden_models;
         label = list.length <= 2 ? list.map((m) => m.display_name).join(' / ') : `${list[0].display_name} +${list.length - 1}`;
@@ -1261,15 +1280,26 @@ function quotaObservationFromRawFile(quotaRawPath) {
   }
 }
 
+function isValidQuotaCyclesPayload(raw) {
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    && raw.pools != null && typeof raw.pools === 'object' && !Array.isArray(raw.pools)
+    && (raw.version === undefined || raw.version === 1 || raw.version === QUOTA_CYCLES_VERSION);
+}
+
 export function loadQuotaCycles(quotaCyclesPath, quotaRawPath = null) {
   let ledger = normalizeQuotaCycles(null);
   let loadedFromFile = false;
-  if (quotaCyclesPath && existsSync(quotaCyclesPath)) {
+  if (quotaCyclesPath) {
     try {
-      ledger = normalizeQuotaCycles(JSON.parse(readFileSync(quotaCyclesPath, 'utf8')));
-      loadedFromFile = true;
-    } catch {
-      ledger = normalizeQuotaCycles(null);
+      const { data, source, recovered } = readJsonDurable(quotaCyclesPath, isValidQuotaCyclesPayload);
+      if (source !== 'empty' && data) {
+        ledger = normalizeQuotaCycles(data);
+        loadedFromFile = true;
+        if (source !== 'primary' && recovered) writeJsonDurable(quotaCyclesPath, ledger);
+      }
+    } catch (err) {
+      console.error('[agy-lens] could not load or restore quota-cycles.json:', err.message);
+      return ledger;
     }
   }
   const hasAny = Object.values(ledger.pools).some((arr) => Array.isArray(arr) && arr.length > 0);
@@ -1280,8 +1310,10 @@ export function loadQuotaCycles(quotaCyclesPath, quotaRawPath = null) {
       ledger = merged.ledger;
       if (merged.changed && quotaCyclesPath) {
         try {
-          writeJsonAtomic(quotaCyclesPath, ledger);
-        } catch { /* ignore */ }
+          writeJsonDurable(quotaCyclesPath, ledger);
+        } catch (err) {
+          console.error('[agy-lens] could not seed quota-cycles.json:', err.message);
+        }
       }
     }
   }
@@ -1293,7 +1325,7 @@ export function recordQuotaCycles(quotaCyclesPath, quotaResult) {
   const { ledger, changed } = mergeQuotaObservation(current, quotaResult);
   if (changed && quotaCyclesPath) {
     try {
-      writeJsonAtomic(quotaCyclesPath, ledger);
+      writeJsonDurable(quotaCyclesPath, ledger);
     } catch (err) {
       console.error('[agy-lens] could not write quota-cycles.json:', err.message);
     }

@@ -3078,7 +3078,7 @@ test('Updater: semver comparisons, release parsers, URL sanitization, fallback &
   assert.ok(!qGridHtml.includes('diff-shrink') && !qGridHtml.includes('diff-grow'));
   assert.ok(qHtml.includes('Low usage'));
   assert.ok(qHtml.includes('Spent $0.50'));
-  assert.ok(qHtml.includes('1 reset this month'));
+  assert.ok(qHtml.includes('1 reset in 30d'));
   assert.ok(qHtml.includes('Shrunk vs now') && qHtml.includes('Grown vs now'));
   assert.ok(!qHtml.includes('wcycles-note'));
   assert.ok(!qHtml.includes('(Δ'));
@@ -3153,7 +3153,7 @@ test('Updater: semver comparisons, release parsers, URL sanitization, fallback &
   assert.ok(!multiZh.includes('$1,409.50'));
   assert.ok(multiZh.includes('--heat-c:var(--c-tool)') && multiZh.includes('--heat-c:var(--c-agent)'));
   const wcySecZh = multiZh.slice(wcyStart, wcyEnd);
-  assert.ok(wcySecZh.includes('>本月<') && wcySecZh.includes('>三个月<') && wcySecZh.includes('>全部<'));
+  assert.ok(wcySecZh.includes('>近 30 天<') && wcySecZh.includes('>三个月<') && wcySecZh.includes('>全部<'));
   assert.ok(wcySecZh.indexOf('Claude / GPT') < wcySecZh.indexOf('Gemini'));
   assert.ok(wcySecZh.includes('峰值 $2,043.21'));
   assert.ok(wcySecZh.includes('$2k') && wcySecZh.includes('$1k'));
@@ -3161,7 +3161,7 @@ test('Updater: semver comparisons, release parsers, URL sanitization, fallback &
   assert.ok(wcySecZh.includes('<div class="cy-chart">'));
   const [claudePoolHtml, geminiPoolHtml] = wcySecZh.split('<div class="wcy-pool"').slice(1);
   assert.ok(claudePoolHtml.includes('峰值 $45.63') && claudePoolHtml.includes('<span class="wcy-cur">$45.63</span>'));
-  assert.ok(claudePoolHtml.includes('本月刷新 1 次') && !claudePoolHtml.includes('提前'));
+  assert.ok(claudePoolHtml.includes('近 30 天刷新 1 次') && !claudePoolHtml.includes('提前'));
   const claudeGridHtml = claudePoolHtml.split('<div class="heat-foot">')[0];
   assert.ok(claudeGridHtml.includes('style="--cols:10;--rows:3"'));
   assert.equal((claudeGridHtml.match(/<div class="cbar\b/g) || []).length, 10);
@@ -3170,7 +3170,7 @@ test('Updater: semver comparisons, release parsers, URL sanitization, fallback &
   assert.ok(!claudeGridHtml.includes('diff-shrink') && !claudeGridHtml.includes('diff-grow'));
   assert.ok(geminiPoolHtml.includes('<span class="wcy-cur">$1,363.87</span>'));
   assert.ok(geminiPoolHtml.includes('-33.2%'));
-  assert.ok(geminiPoolHtml.includes('本月刷新 2 次 · 提前 1 次'));
+  assert.ok(geminiPoolHtml.includes('近 30 天刷新 2 次 · 提前 1 次'));
   assert.ok(geminiPoolHtml.includes('累计满额估值 $3,407.08'));
   assert.ok(geminiPoolHtml.includes('提前刷新'));
   const geminiGridHtml = geminiPoolHtml.split('<div class="heat-foot">')[0];
@@ -3210,13 +3210,59 @@ test('Updater: semver comparisons, release parsers, URL sanitization, fallback &
   });
   assert.ok(multiEn.includes('Spent $826.23') && !multiEn.replace(/\s+title="[^"]*"/g, '').includes('· 7d'));
   assert.ok(multiEn.includes('Peak $2,043.21') && multiEn.includes('<span class="wcy-cur">$1,363.87</span>'));
-  assert.ok(multiEn.includes('2 resets this month · 1 early'));
+  assert.ok(multiEn.includes('2 resets in 30d · 1 early'));
   assert.ok(multiEn.includes('Total full value $3,407.08'));
   assert.ok(multiEn.includes('Early reset'));
   assert.ok(multiEn.includes('Full ≈ $2,043.21') && multiEn.includes('Full ≈ $1,363.87'));
   assert.ok(multiEn.includes('Shrunk vs now') && multiEn.includes('Grown vs now'));
-  assert.ok(multiEn.includes('>This month<') && multiEn.includes('>3 months<') && multiEn.includes('>All<'));
+  assert.ok(multiEn.includes('>30 days<') && multiEn.includes('>3 months<') && multiEn.includes('>All<'));
   assert.ok(multiEn.includes('data-qperiod="month"') && multiEn.includes('data-qperiod="m3"') && multiEn.includes('data-qperiod="all"'));
+
+  // Cross-month Dec 1 anchor still keeps rolling 30d November cycles, and claude_gpt honors dynamic pool labels.
+  const crossMonthZh = renderQuotaHtml({
+    data: {
+      plan: 'Google AI Ultra',
+      fetched_at: '2026-12-01T08:00:00Z',
+      pools: [
+        { id: 'claude_gpt', category: 'claude_gpt', label: 'Claude models', label_zh: 'Claude 模型', limits: [] },
+      ],
+    },
+    historyData: {
+      weekly_cycles: {
+        claude_gpt: [
+          {
+            cycle_start: '2026-11-27T01:22:25Z',
+            reset_time: '2026-12-04T01:22:25Z',
+            observed_at: '2026-12-01T01:28:13Z',
+            cycle_duration_ms: 7 * 86400_000,
+            is_current: true,
+            used_fraction: 0.516,
+            remaining_fraction: 0.484,
+            cycle_cost_usd: 23.5,
+            weekly_value_usd: 45.63,
+          },
+          {
+            cycle_start: '2026-11-19T13:59:24Z',
+            ended_at: '2026-11-26T07:00:49Z',
+            reset_time: '2026-11-26T13:59:24Z',
+            cycle_duration_ms: 7 * 86400_000,
+            is_current: false,
+            used_fraction: 0.993,
+            remaining_fraction: 0.007,
+            cycle_cost_usd: 45.32,
+            weekly_value_usd: 45.63,
+          },
+        ],
+      },
+      weekly_value_usd: { claude_gpt: 45.63 },
+    },
+    openKeys: new Set(),
+    t: createTranslator('zh'),
+    lang: 'zh',
+  });
+  assert.ok(crossMonthZh.includes('<div class="pool-label">Claude 模型</div>'));
+  assert.ok(crossMonthZh.includes('近 30 天刷新 2 次'));
+  assert.ok(crossMonthZh.includes('0.7%'));
 
   // 3-month & All-time refresh-cycle bar charts (9 cycles $400..$2000): steady height with m3 (14 cols) and all (24 cols).
   const scrollCycles = Array.from({ length: 9 }, (_, idx) => {

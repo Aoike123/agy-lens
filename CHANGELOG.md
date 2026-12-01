@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.8.3] - 2026-12-01
+
+### Added
+
+- **Durable critical-data vault (`<DATA_DIR>/vault/`)** (`sidecars/agy-lens/lib/vault.mjs`, `sidecars/agy-lens/lib/history.mjs`, `sidecars/agy-lens/main.mjs`): separated append-only `vault/usage-ledger.json` (15-minute buckets per conversation/model written as conversations are scanned, not only after deletion; migrates existing `history-cache.json` archives on first run) and `vault/cycle-snapshots.json` (freezes settled weekly cycle values/costs/calls after 1h or early reset and restores `frozen: true` if underlying history shrinks) from rebuildable caches. Includes 3-generation `.bak1`–`.bak3` rotation, atomic rename retries, `.corrupt-*` quarantine on parse/validation failure, and `AGY_LENS_VAULT_DIR` override support.
+
+### Changed
+
+- **Rolling 30-day cycle history window** (`sidecars/agy-lens/web/views/quota.js`, `sidecars/agy-lens/web/i18n.js`): changed the default cycle valuation window (`month` pill) from calendar month-start to a rolling 30-day window (`endDay - 29`) with matching `"30 days"` / `"近 30 天"` labels so month boundaries no longer hide recent cycles.
+- **Durable `quota-cycles.json` persistence** (`sidecars/agy-lens/lib/quota.mjs`): switched `loadQuotaCycles` and `recordQuotaCycles` to `readJsonDurable` / `writeJsonDurable` so corrupt primary files are quarantined and recovered from backups instead of being overwritten by an empty ledger.
+
+### Fixed
+
+- **Sync quota pool members and labels with server group descriptions** (`sidecars/agy-lens/lib/quota.mjs`, `sidecars/agy-lens/web/views/quota.js`): `parseQuotaSummary` now extracts authoritative member lists from `"Models within this group: ..."` descriptions and `parseQuota` filters both visible and hidden pool members by exact family/base/display name match (falling back safely if unparsed or empty), removing retired models such as Gemini 4 Argon, Gemini 3.8 Flash, GPT-OSS 120B, and unlisted internal variants from pools and letting `claude_gpt` use its dynamic pool label (`Claude models` / `Claude 模型`).
+
 ## [2.8.2] - 2026-11-30
 
 ### Fixed

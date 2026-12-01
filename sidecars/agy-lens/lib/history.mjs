@@ -5,7 +5,7 @@
  * Pure Node.js ESM using built-in `node:sqlite` (zero Python or external
  * npm dependencies). Always opens databases read-only.
  *
- *   node lib/history.mjs --json [--cache PATH] [--root DIR[=label]]... [--days 365] [--pricing-file PATH]
+ *   node lib/history.mjs --json [--cache PATH] [--vault DIR] [--root DIR[=label]]... [--days 365] [--pricing-file PATH]
  */
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -26,6 +26,7 @@ import {
   writeJsonAtomic,
 } from './pb.mjs';
 import { LONG_CONTEXT_THRESHOLD, costOf, costPartsOf, loadPricingFile, priceInfo } from './pricing.mjs';
+import { quarantineCorruptFile, readJsonDurable, writeJsonDurable } from './vault.mjs';
 
 export const CACHE_VERSION = 7;
 export const ENUM_PREFIX = 'enum:';
@@ -479,7 +480,6 @@ export async function findSubagentSources(roots, conversationId, cachePath = nul
       if (typeof v === 'string' && v && !v.startsWith(ENUM_PREFIX)) mergedEnums[k] = v;
     }
   }
-  const normKey = (k) => (process.platform === 'win32' ? String(k).toLowerCase() : String(k));
   const rootSet = new Set(roots.map(([rawRoot]) => normKey(resolve(expandHome(rawRoot)))));
   const archivedById = new Map();
   for (const [key, entry] of Object.entries(cachedDbs || {})) {
@@ -544,12 +544,18 @@ export async function findSubagentDbs(roots, conversationId) {
 // Older cache versions are still read so usage from conversations Antigravity has
 // since deleted is not lost on upgrade; their live entries are re-parsed.
 const READABLE_CACHE_VERSIONS = new Set([4, 5, 6, CACHE_VERSION]);
+const normKey = (k) => (process.platform === 'win32' ? k.toLowerCase() : k);
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isValidLedger = (data) => isRecord(data) && data.version === 1 && isRecord(data.convs);
+const isValidSnapshots = (data) => isRecord(data) && data.version === 1 && isRecord(data.pools)
+  && Object.values(data.pools).every((pool) => isRecord(pool) && Object.values(pool).every(isRecord));
 
 // Returns { dbs, legacy, enums }: `legacy` records which legacy cache files were imported.
 export function loadCacheFile(cachePath) {
   if (!cachePath) return { dbs: {}, legacy: {}, enums: {} };
+  const target = expandHome(cachePath);
   try {
-    const data = JSON.parse(readFileSync(expandHome(cachePath), 'utf8'));
+    const data = JSON.parse(readFileSync(target, 'utf8'));
     if (data && typeof data === 'object' && READABLE_CACHE_VERSIONS.has(data.version) && data.dbs && typeof data.dbs === 'object' && !Array.isArray(data.dbs)) {
       const legacy = data.legacy && typeof data.legacy === 'object' && !Array.isArray(data.legacy) ? data.legacy : {};
       const enums = data.enums && typeof data.enums === 'object' && !Array.isArray(data.enums) ? data.enums : {};
@@ -560,7 +566,10 @@ export function loadCacheFile(cachePath) {
       }
       return { dbs: out, legacy: {}, enums };
     }
-  } catch { /* ignore */ }
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) return { dbs: {}, legacy: {}, enums: {} };
+  }
+  quarantineCorruptFile(target);
   return { dbs: {}, legacy: {}, enums: {} };
 }
 
@@ -576,6 +585,23 @@ const rowCalls = (entry) => {
   for (const r of entry.calls) n += Array.isArray(r) && r.length >= 8 ? r[6] : 1;
   return n;
 };
+
+const rowTokens = (entry) => entry.calls.reduce((sum, r) => sum + r[2] + r[3] + r[4] + r[5], 0);
+const archiveMetadata = ['parent', 'agent', 'project_id', 'project_name', 'first_input', 'title', 'label'];
+
+// Keep the most complete usage and fill missing metadata even from a smaller scan.
+function mergeArchive(previous, candidate) {
+  if (!Array.isArray(previous?.calls)) return candidate;
+  if (previous === candidate) return previous;
+  const delta = rowCalls(candidate) - rowCalls(previous);
+  const betterUsage = delta > 0 || (delta === 0 && rowTokens(candidate) > rowTokens(previous));
+  const best = betterUsage ? candidate : previous;
+  const other = betterUsage ? previous : candidate;
+  const additions = archiveMetadata.filter((k) => !best[k] && other[k]
+    && (k !== 'project_name' || !best.project_id || best.project_id === other.project_id));
+  if (!additions.length) return best;
+  return { ...best, ...Object.fromEntries(additions.map((k) => [k, other[k]])) };
+}
 
 /**
  * Reads another history cache (older plugin builds, other installs, backups:
@@ -601,7 +627,8 @@ export function readLegacyCache(filePath) {
       calls,
       names: e.names && typeof e.names === 'object' && !Array.isArray(e.names) ? e.names : {},
       first_input: typeof e.first_input === 'string' ? e.first_input : null,
-      ...(typeof e.label === 'string' ? { label: e.label } : {}),
+      ...Object.fromEntries(archiveMetadata.filter((k) => typeof e[k] === 'string').map((k) => [k, e[k]])),
+      ...(isRecord(e.enums) ? { enums: e.enums } : {}),
       ...(e.archived ? { archived: true } : {}),
     };
   }
@@ -650,6 +677,32 @@ export const WEEK_SEC = 7 * 24 * 3600;
 export const MIN_CYCLE_USED_FRACTION = 0.05;
 export const MIN_DELTA_FINE_FRACTION = 0.03;
 export const MIN_DELTA_COARSE_FRACTION = 0.05;
+
+const SNAPSHOT_FIELDS = [
+  'weekly_value_usd', 'observed_cost_usd', 'cycle_cost_usd', 'observed_calls', 'cycle_calls',
+  'eval_used_fraction', 'external_used_fraction', 'used_fraction', 'cost_estimated', 'cost_partial',
+];
+
+function applyCycleSnapshots(snapshots, pk, cycles, nowMs, pricingSource) {
+  let dirty = false;
+  for (const cy of cycles) {
+    const resetMs = Date.parse(cy.reset_time);
+    if (cy.is_current || !(cy.ended_at || (resetMs && nowMs - resetMs >= 3600_000))) continue;
+    const snap = snapshots.pools[pk]?.[cy.reset_time];
+    if (snap && cy.observed_calls < (snap.observed_calls || 0)) {
+      for (const field of SNAPSHOT_FIELDS) cy[field] = snap[field];
+      cy.frozen = true;
+    } else if (cy.weekly_value_usd > 0 && (
+      !snap || snap.pricing_source !== pricingSource || SNAPSHOT_FIELDS.some((field) => snap[field] !== cy[field])
+    )) {
+      const values = Object.fromEntries(SNAPSHOT_FIELDS.map((field) => [field, cy[field]]));
+      const pool = snapshots.pools[pk] ??= {};
+      pool[cy.reset_time] = { ...values, frozen_at: new Date().toISOString(), pricing_source: pricingSource };
+      dirty = true;
+    }
+  }
+  return dirty;
+}
 const GAP_MIN_DURATION_MS = 2 * 3600_000;
 const DISP_MIN_DELTA = 0.04;
 const DISP_MAX_TARGET_DELTA = 0.07;
@@ -1491,6 +1544,8 @@ function dominantPool(primaryPool, ...maps) {
 
 export async function scan(roots, {
   cachePath = null,
+  vaultPath = null,
+  cycleSnapshotsPath = null,
   days = 365,
   now = new Date(),
   stats = null,
@@ -1506,6 +1561,16 @@ export async function scan(roots, {
   const st = stats || {};
   st.hits = 0;
   st.misses = 0;
+
+  const vaultRead = vaultPath ? readJsonDurable(vaultPath, isValidLedger) : null;
+  const ledger = vaultRead?.data ?? { version: 1, convs: {} };
+  const ledgerKeys = new Map(Object.keys(ledger.convs).map((k) => [normKey(k), k]));
+  let ledgerDirty = false;
+  const snapshots = cycleSnapshotsPath
+    ? readJsonDurable(cycleSnapshotsPath, isValidSnapshots).data ?? { version: 1, pools: {} }
+    : null;
+  if (snapshots) snapshots.pools = Object.assign(Object.create(null), snapshots.pools);
+  let snapDirty = false;
 
   const [customPrices, pricingSource, pricingFetchedAt] = loadPricingFile(pricingFile);
   const catalog = loadModelCatalog(modelCatalogPath);
@@ -1567,23 +1632,25 @@ export async function scan(roots, {
     }
   }
 
-  // Conversations Antigravity deleted from disk: keep counting their usage, from
-  // this cache and from other history caches (older builds, backups).
-  const normKey = (k) => (process.platform === 'win32' ? k.toLowerCase() : k);
+  // Recover deleted conversations from the ledger, current cache, then legacy caches.
   const rootLabels = new Map();
   for (const [rawRoot, label] of roots) rootLabels.set(normKey(resolve(expandHome(rawRoot))), label);
   const liveKeys = new Set(Object.keys(newCache).map(normKey));
   const archived = new Map(); // normKey -> [key, entry]
   const offerArchived = (key, cached) => {
-    if (!cached || typeof cached !== 'object' || !Array.isArray(cached.calls) || !cached.calls.length) return false;
+    if (!Array.isArray(cached?.calls) || (!cached.calls.length && !(vaultPath && cached.archived))) return false;
     const nk = normKey(key);
     if (liveKeys.has(nk) || !rootLabels.has(normKey(dirname(key)))) return false;
     const prev = archived.get(nk);
-    if (prev && rowCalls(prev[1]) >= rowCalls(cached)) return false;
     if (!prev && existsSync(key)) return false;
-    archived.set(nk, [prev ? prev[0] : key, archiveEntry(cached)]);
+    if (!vaultPath && prev && rowCalls(prev[1]) >= rowCalls(cached)) return false;
+    const candidate = archiveEntry(cached);
+    const selected = vaultPath ? mergeArchive(prev?.[1], candidate) : candidate;
+    if (prev && prev[1] === selected) return false;
+    archived.set(nk, [prev ? prev[0] : key, selected]);
     return true;
   };
+  for (const [key, entry] of Object.entries(ledger.convs)) offerArchived(key, entry);
   for (const [key, cached] of Object.entries(oldCache)) offerArchived(key, cached);
 
   const legacy = { ...oldLegacy };
@@ -1600,13 +1667,14 @@ export async function scan(roots, {
     legacy[full] = stamp;
   }
 
-  for (const [nk, [key, entry]] of archived) {
+  for (const [key, selected] of archived.values()) {
+    // Enrichment below must not mutate the ledger before its comparison.
+    const entry = { ...selected };
     const dir = dirname(key);
     const label = typeof entry.label === 'string' && entry.label ? entry.label : rootLabels.get(normKey(dir));
     const base = key.slice(dir.length + 1);
     newCache[key] = entry;
     perDb.push([key, entry, label, base.endsWith('.db') ? base.slice(0, -3) : base]);
-    void nk;
   }
   const archivedCount = archived.size;
   st.imported = importedCount;
@@ -1618,11 +1686,17 @@ export async function scan(roots, {
     : [new Map(), new Map(), new Map(), new Map(), new Map()];
   const parentOf = new Map();
   const projectOf = new Map();
-  for (const [, entry, , stem] of perDb) {
+  for (const [key, entry, , stem] of perDb) {
+    if (vaultPath) {
+      const title = titles.get(stem);
+      if (title) entry.title = title;
+      else if (entry.title) titles.set(stem, entry.title);
+    }
     const pid = summaryParents.get(stem);
     if (pid) entry.parent = pid;
     const agent = agents.get(stem);
     if (agent) entry.agent = agent;
+    else if (vaultPath && entry.agent) agents.set(stem, entry.agent);
     const proj = summaryProjects.get(stem);
     if (proj) {
       entry.project_id = proj.id;
@@ -1639,7 +1713,19 @@ export async function scan(roots, {
       });
     }
     if (typeof entry.parent === 'string' && entry.parent && entry.parent !== stem) parentOf.set(stem, entry.parent);
+    if (vaultPath) {
+      const nk = normKey(key);
+      const ledgerKey = ledgerKeys.get(nk) ?? key;
+      const previous = ledger.convs[ledgerKey];
+      const selected = mergeArchive(previous, archiveEntry(entry));
+      if (selected !== previous) {
+        ledger.convs[ledgerKey] = selected;
+        ledgerKeys.set(nk, ledgerKey);
+        ledgerDirty = true;
+      }
+    }
   }
+  if (ledgerDirty) writeJsonDurable(vaultPath, ledger);
   for (const [id, pid] of summaryParents) if (!parentOf.has(id)) parentOf.set(id, pid);
   for (const [id, proj] of summaryProjects) if (!projectOf.has(id)) projectOf.set(id, proj);
 
@@ -2288,6 +2374,7 @@ export async function scan(roots, {
         tier: cy.tier,
       };
     });
+    if (snapshots && applyCycleSnapshots(snapshots, pk, outList, now.getTime(), pricingSource)) snapDirty = true;
     const weightedMedian = (entries) => {
       if (!entries.length) return null;
       const sorted = [...entries].sort((a, b) => a.val - b.val);
@@ -2527,6 +2614,7 @@ export async function scan(roots, {
     const latestValid = outList.find((x) => x.weekly_value_usd !== null && x.weekly_value_usd > 0);
     weeklyValueOut[pk] = latestValid ? latestValid.weekly_value_usd : null;
   }
+  if (snapDirty) writeJsonDurable(cycleSnapshotsPath, snapshots);
 
   if (hasRecordedCycles) {
     for (const bm of models) {
@@ -2697,6 +2785,9 @@ export async function scan(roots, {
     pricing_fetched_at: pricingFetchedAt,
     sources,
     archived_conversations: archivedCount,
+    ...(vaultPath ? { vault: {
+      path: vaultPath, convs: Object.keys(ledger.convs).length, recovered: vaultRead.recovered, source: vaultRead.source,
+    } } : {}),
     errors,
     scanned_at: formatLocalIso(Date.now() / 1000),
     elapsed_ms: Math.trunc(performance.now() - t0),
@@ -2707,6 +2798,7 @@ export async function scan(roots, {
 
 export async function cliMain(argv) {
   let cachePath = null;
+  let vaultDirectory = null;
   let days = 365;
   let pricingFile = null;
   let modelCatalogPath = null;
@@ -2715,13 +2807,18 @@ export async function cliMain(argv) {
     const a = argv[i];
     if (a === '--json') continue;
     if (a === '--cache' && i + 1 < argv.length) cachePath = argv[++i];
+    else if (a === '--vault' && i + 1 < argv.length) vaultDirectory = resolve(expandHome(argv[++i]));
     else if (a === '--days' && i + 1 < argv.length) days = parseInt(argv[++i], 10) || 365;
     else if (a === '--pricing-file' && i + 1 < argv.length) pricingFile = argv[++i];
     else if (a === '--model-catalog' && i + 1 < argv.length) modelCatalogPath = argv[++i];
     else if (a === '--root' && i + 1 < argv.length) rawRoots.push(argv[++i]);
   }
   const roots = rawRoots.length ? rawRoots.map(parseRoot) : defaultRoots();
-  const report = await scan(roots, { cachePath, days, pricingFile, modelCatalogPath });
+  const report = await scan(roots, {
+    cachePath, days, pricingFile, modelCatalogPath,
+    vaultPath: vaultDirectory && join(vaultDirectory, 'usage-ledger.json'),
+    cycleSnapshotsPath: vaultDirectory && join(vaultDirectory, 'cycle-snapshots.json'),
+  });
   process.stdout.write(`${JSON.stringify(report)}\n`);
   return 0;
 }
