@@ -37,6 +37,7 @@ import {
   periodCutoff,
   PERIODS,
   periodQuotaSummary,
+  poolNameDict,
   pricingSourceName,
   poolRowLabel,
   pricingTip,
@@ -226,7 +227,7 @@ export function renderTotalsHeroHtml(data, { period = 'd30', quotaData = null, p
     || (period === 'all' && Array.isArray(data && data.by_model) && data.by_model.some((m) => num(m.calls) > 0 && !isNum(m.est_cost_usd)));
   const costStr = fmtCost(p.est_cost_usd, { estimated: !!p.cost_estimated, partial: costPartial && isNum(p.est_cost_usd) });
   const costTip = pricingTip(data && data.pricing_source, data && data.pricing_fetched_at, { partial: costPartial }, t, lang);
-  const pc = t('poolCompact');
+  const pc = poolNameDict(t, true);
   const weeklyValueUsd = (data && data.weekly_value_usd) || {};
   const poolList = knownQuotaPools(quotaData && !quotaData.error ? quotaData.weekly : null, weeklyValueUsd);
   const liveEntries = poolList.map((k) => ({ k, eff: liveWeeklyEntry(quotaData, k) })).filter((x) => x.eff != null);
@@ -385,7 +386,7 @@ function convDetailHtml(c, data, { tree = false, maxTok = 0, openKeys, t, lang }
   const wVal = convWeeklyLabel(c, { compact: false, weeklyValueUsd, quotaCalibration, t });
   const cPools = c.cost_by_pool || {};
   const activePools = sortActivePools(c, weeklyValueUsd, quotaCalibration);
-  const pn = t('poolShort');
+  const pn = poolNameDict(t, false);
   const poolRows = activePools.length > 1
     ? `<div class="conv-models"><ul class="mini">${activePools.map((pk) => {
       const cost = num(cPools[pk]);

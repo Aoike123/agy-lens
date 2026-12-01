@@ -98,12 +98,15 @@ test('parseQuota on real-shaped data: categories, order, plan, tier', () => {
   assert.equal(claude.kind, 'models');
   assert.equal(claude.label, 'Claude / GPT-OSS models');
   assert.equal(claude.label_zh, 'Claude / GPT-OSS 模型');
+  assert.equal(claude.short_label, 'Claude / GPT-OSS');
   assert.equal(claude.remaining_fraction, 0.69);
   assert.equal(claude.reset_time, '2026-11-20T14:42:42.000Z');
   assert.equal(gemini.label, 'Gemini models');
   assert.equal(gemini.label_zh, 'Gemini 模型');
+  assert.equal('short_label' in gemini, false);
   assert.equal(tab.kind, 'tab');
   assert.equal(tab.label_zh, 'Tab 补全');
+  assert.equal('short_label' in tab, false);
 });
 
 test('parseQuota dedupes models, hides internal ones, groups families', () => {
@@ -163,6 +166,7 @@ test('parseQuota without picker info falls back to named models', () => {
   assert.equal(r.pools.length, 2);
   assert.equal(r.pools[0].category, 'claude_gpt');
   assert.equal(r.pools[0].label, 'Claude models');
+  assert.equal(r.pools[0].short_label, 'Claude');
   assert.equal(r.pools[0].limits[0].kind, 'weekly');
   assert.deepEqual(r.pools[1].models.map((m) => m.id).sort(), ['gemini-3-flash', 'gemini-3-pro']);
   assert.deepEqual(r.pools[1].hidden_models, [{ id: 'internal', display_name: 'internal' }]);
@@ -2175,4 +2179,27 @@ test('parseQuota prefers authoritative RetrieveUserQuotaSummary over stale/infer
   assert.deepEqual(r5.pools.map((p) => p.category), ['claude_gpt']);
   assert.deepEqual(r5.pools[0].limits.map((l) => [l.kind, l.remaining_fraction]), [['weekly', 0.4], ['5h', 0.8]]);
   assert.equal(r5.pools[0].models.length, 2);
+  assert.equal(r5.pools[0].short_label, 'Claude');
+
+  // Split Opus/Sonnet pools never emit short_label overrides.
+  const splitOpus = {
+    response: {
+      models: {
+        'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)', quotaInfo: { remainingFraction: 0.5, resetTime: '2026-11-21T00:00:00Z' }, modelProvider: 'MODEL_PROVIDER_ANTHROPIC' },
+      },
+      agentModelSorts: [{ groups: [{ modelIds: ['claude-opus-5-5-high'] }] }],
+    },
+  };
+  const splitSummary = {
+    response: {
+      groups: [{
+        displayName: 'Claude Opus models',
+        description: 'Models within this group: Claude Opus 5.5',
+        buckets: [{ bucketId: 'claude-opus-weekly', window: 'weekly', remainingFraction: 0.5, resetTime: '2026-11-21T00:00:00Z' }],
+      }],
+    },
+  };
+  const rSplit = parseQuota(null, splitOpus, NOW, splitSummary);
+  assert.equal(rSplit.pools[0].category, 'claude_opus');
+  assert.equal('short_label' in rSplit.pools[0], false);
 });

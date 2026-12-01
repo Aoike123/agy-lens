@@ -643,6 +643,7 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
     let kind = 'models';
     let label;
     let label_zh;
+    let short_label;
     let slug;
     if (g.tab) {
       kind = 'tab';
@@ -673,8 +674,9 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
             label_zh = SUMMARY_POOL_LABELS.claude_sonnet[1];
           } else if (g.summaryCat === 'claude_gpt') {
             slug = 'claude_gpt';
-            label = `${names.join(' / ')} models`;
-            label_zh = `${names.join(' / ')} 模型`;
+            short_label = names.join(' / ');
+            label = `${short_label} models`;
+            label_zh = `${short_label} 模型`;
           } else if (allOpus && (claudeGroupCount > 1 || Boolean(summary.byCategory.claude_opus))) {
             slug = 'claude_opus';
             label = SUMMARY_POOL_LABELS.claude_opus[0];
@@ -685,8 +687,9 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
             label_zh = SUMMARY_POOL_LABELS.claude_sonnet[1];
           } else {
             slug = 'claude_gpt';
-            label = `${names.join(' / ')} models`;
-            label_zh = `${names.join(' / ')} 模型`;
+            short_label = names.join(' / ');
+            label = `${short_label} models`;
+            label_zh = `${short_label} 模型`;
           }
         } else {
           label = `${names.join(' / ')} models`;
@@ -713,6 +716,7 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
       kind,
       label,
       label_zh,
+      ...(short_label ? { short_label } : {}),
       remaining_fraction: g.remaining_fraction,
       reset_time: g.reset_time,
       limits: [inferLimit(g.remaining_fraction, g.reset_time, now)],

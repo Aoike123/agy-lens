@@ -20,6 +20,7 @@ import {
   knownQuotaPools,
   newTok,
   num,
+  poolNameDict,
   poolRowLabel,
   pricingTip,
   QUOTA_STALE_MS,
@@ -263,7 +264,7 @@ function sessionHtml(r, { historyData, conversationId = '', t, lang }) {
     }
     const cPools = s.cost_by_pool || {};
     const activePools = sortActivePools(s, weeklyValueUsd, quotaCalibration);
-    const pn = t('poolShort');
+    const pn = poolNameDict(t, false);
     if (activePools.length > 1) {
       poolRows = `<div class="session-pools"><ul class="mini">${activePools.map((pk) => {
         const cost = num(cPools[pk]);

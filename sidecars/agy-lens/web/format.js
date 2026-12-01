@@ -36,6 +36,53 @@ export function formatPoolName(pk, dict) {
   if (!raw) return '';
   return raw.split('_').filter(Boolean).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
 }
+
+let poolNameOverrides = {};
+
+function normalizePoolNameMap(map) {
+  const out = {};
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
+  for (const key of Object.keys(map).sort()) {
+    if (!/^[a-z0-9_]+$/.test(key)) continue;
+    const raw = map[key];
+    if (typeof raw !== 'string') continue;
+    const val = raw.trim();
+    if (val) out[key] = val;
+  }
+  return out;
+}
+
+export function setPoolNameOverrides(map) {
+  const next = normalizePoolNameMap(map);
+  if (JSON.stringify(next) === JSON.stringify(poolNameOverrides)) return false;
+  poolNameOverrides = next;
+  return true;
+}
+
+export function getPoolNameOverrides() {
+  return { ...poolNameOverrides };
+}
+
+export function poolNameDict(t, compact = false) {
+  const base = typeof t === 'function' ? t(compact ? 'poolCompact' : 'poolShort') : null;
+  const out = base && typeof base === 'object' && !Array.isArray(base) ? { ...base } : {};
+  for (const [k, v] of Object.entries(poolNameOverrides)) {
+    out[k] = compact ? v.replace(/\s*\/\s*/g, '/') : v;
+  }
+  return out;
+}
+
+export function poolNameOverridesFromQuota(data) {
+  if (!data || data.error || !Array.isArray(data.pools)) return null;
+  const out = {};
+  for (const p of data.pools) {
+    if (!p || p.kind === 'tab' || typeof p.category !== 'string' || !/^[a-z0-9_]+$/.test(p.category)) continue;
+    if (typeof p.short_label !== 'string') continue;
+    const val = p.short_label.trim();
+    if (val && !Object.hasOwn(out, p.category)) out[p.category] = val;
+  }
+  return out;
+}
 export const TABS = ['overview', 'quota', 'history'];
 export const PERIODS = ['today', 'd7', 'd30', 'all'];
 export const CYCLE_PERIODS = ['month', 'm3', 'all'];
@@ -478,8 +525,8 @@ export function convWeeklyLabel(c, { compact = true, weeklyValueUsd = null, quot
     return t('ofPoolQuota', fmtPctNum(items[0].pct));
   }
   if (items.length >= 2) {
-    const pc = t('poolCompact');
-    const hasDict = Boolean(pc && typeof pc === 'object');
+    const pc = poolNameDict(t, true);
+    const hasDict = Object.keys(pc).length > 0;
     if (!compact && hasDict) {
       return items.map((x) => `${formatPoolName(x.pool, pc)} ${fmtPctNum(x.pct)}`).join(' · ');
     }

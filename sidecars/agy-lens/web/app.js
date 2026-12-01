@@ -12,9 +12,11 @@ import {
   getJson as fetchJson,
   HISTORY_VIEWS,
   PERIODS,
+  poolNameOverridesFromQuota,
   postJson as sendJson,
   QUOTA_STALE_MS,
   HISTORY_STALE_MS,
+  setPoolNameOverrides,
   TABS,
 } from './format.js';
 import { createOverviewController } from './views/overview.js';
@@ -97,6 +99,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     tab = TABS.includes(store.get('ctx.tab', 'overview')) ? store.get('ctx.tab', 'overview') : 'overview';
     let workspace = '';
     const openKeys = new Set();
+    try {
+      const savedPoolNames = JSON.parse(store.get('ctx.poolNames', '') || 'null');
+      if (savedPoolNames && typeof savedPoolNames === 'object' && !Array.isArray(savedPoolNames)) {
+        setPoolNameOverrides(savedPoolNames);
+      }
+    } catch { /* ignore malformed pool names */ }
     let updateInfo = null;
     let updateState = 'idle'; // 'idle' | 'installing' | 'reloading' | 'restart-needed' | 'error'
     let updateError = '';
@@ -450,8 +458,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       setMeta,
       onBusyChange: syncRefreshButton,
       onDataChange: () => {
-        if (history) history.syncFromQuota();
-        if (overview) overview.syncWeekly();
+        const ov = quota ? poolNameOverridesFromQuota(quota.loader.data) : null;
+        const namesChanged = ov !== null && setPoolNameOverrides(ov);
+        if (namesChanged) {
+          try { store.set('ctx.poolNames', JSON.stringify(ov)); } catch { /* ignore */ }
+        }
+        if (history) {
+          history.syncFromQuota();
+          if (namesChanged && history.loader.data) history.paint();
+        }
+        if (overview) {
+          overview.syncWeekly();
+          if (namesChanged && overview.getReport()) overview.paint();
+        }
       },
       onWakeComplete: () => {
         if (history && !history.loader.loading) history.loader.load({ refresh: true, silent: true });

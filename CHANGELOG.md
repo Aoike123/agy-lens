@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.8.4] - 2026-12-01
+
+### Fixed
+
+- **Dynamic `claude_gpt` pool display names across History, Overview, and Quota charts** (`sidecars/agy-lens/lib/quota.mjs`, `sidecars/agy-lens/web/format.js`, `sidecars/agy-lens/web/app.js`, `sidecars/agy-lens/web/views/{history,overview,quota}.js`): `parseQuota` now emits `short_label` for `claude_gpt` pools based on active providers (e.g. `"Claude"` when GPT-OSS is absent), and the frontend replaces static `Claude/GPT` / `Claude / GPT` labels via `poolNameDict` overrides persisted in `ctx.poolNames` and synced live on quota updates.
+
 ## [2.8.3] - 2026-12-01
 
 ### Added

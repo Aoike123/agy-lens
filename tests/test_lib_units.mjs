@@ -4184,6 +4184,37 @@ test('HistoryTotalsWeekly: periodCostByPool, periodWeeklySummary & renderTotalsH
   assert.ok(enSampling.includes('Estimating…'));
   assert.ok(enSampling.includes('Live'));
 
+  // Dynamic pool name overrides from live quota keep claude_gpt aligned with Quota tab across History/Overview.
+  const { poolNameDict, poolNameOverridesFromQuota, setPoolNameOverrides } = await import('../sidecars/agy-lens/web/format.js');
+  assert.equal(poolNameOverridesFromQuota(null), null);
+  assert.equal(poolNameOverridesFromQuota({ error: 'failed' }), null);
+  assert.deepEqual(
+    poolNameOverridesFromQuota({
+      pools: [
+        { category: 'claude_gpt', kind: 'models', short_label: 'Claude' },
+        { category: 'gemini', kind: 'models' },
+        { category: 'tab', kind: 'tab', short_label: 'Tab' },
+      ],
+    }),
+    { claude_gpt: 'Claude' },
+  );
+  try {
+    assert.equal(setPoolNameOverrides({ claude_gpt: 'Claude / GPT-OSS' }), true);
+    assert.equal(poolNameDict(tEn, true).claude_gpt, 'Claude/GPT-OSS');
+    assert.equal(poolNameDict(tEn, false).claude_gpt, 'Claude / GPT-OSS');
+
+    assert.equal(setPoolNameOverrides({ claude_gpt: 'Claude' }), true);
+    assert.equal(setPoolNameOverrides({ claude_gpt: 'Claude' }), false);
+    assert.equal(poolNameDict(tZh, true).claude_gpt, 'Claude');
+
+    const dynZhMulti = renderTotalsHeroHtml(historyData, { period: 'd30', quotaData: liveQuota, t: tZh, lang: 'zh' });
+    assert.ok(dynZhMulti.includes('Claude · 官方同步'));
+    assert.ok(dynZhMulti.includes('Claude <b>≈ 41.8%</b>'));
+    assert.ok(!dynZhMulti.includes('Claude/GPT'));
+  } finally {
+    setPoolNameOverrides({});
+  }
+
   // renderListBodyHtml: groups child subagents under parent conversations, badges orphans, and preserves search & hide-subagents.
   const { renderListBodyHtml } = await import('../sidecars/agy-lens/web/views/history.js');
   const nowIso = new Date().toISOString();

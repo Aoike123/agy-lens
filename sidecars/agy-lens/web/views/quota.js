@@ -25,6 +25,7 @@ import {
   parseDate,
   parseDay,
   pctText,
+  poolNameDict,
   QUOTA_STALE_MS,
   resetText,
   tsOf,
@@ -738,7 +739,7 @@ export function weeklyCyclesHtml(historyData, _openKeys, t, lang, poolOrder = nu
 
   const p = CYCLE_PERIODS.includes(period) ? period : 'month';
   const endDay = resolveAnchorDay(historyData, cyclesMap, orderedPools, anchorIso);
-  const pn = t('poolShort');
+  const pn = poolNameDict(t, false);
   const pillLabels = t('cyclePills');
   const pills = CYCLE_PERIODS.map((k) => {
     const on = k === p;
