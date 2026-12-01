@@ -238,11 +238,11 @@ function lookupDirect(slug, customPrices) {
 
 function previewTarget(slug) {
   if (slug.includes('embedding')) return null;
-  if (slug.includes('claude')) {
-    if (slug.includes('opus')) return 'claude-opus-4-6';
-    if (slug.includes('sonnet')) return 'claude-sonnet-4-6';
-    if (slug.includes('haiku')) return 'claude-haiku-4-5';
-    return null;
+  if (slug.includes('claude') || slug.includes('orchestrator')) {
+    if (/(?:^|[^a-z0-9])opus(?:$|[^a-z0-9])/.test(slug)) return 'claude-opus-4-6';
+    if (/(?:^|[^a-z0-9])sonnet(?:$|[^a-z0-9])/.test(slug)) return 'claude-sonnet-4-6';
+    if (/(?:^|[^a-z0-9])haiku(?:$|[^a-z0-9])/.test(slug)) return 'claude-haiku-4-5';
+    if (slug.includes('claude')) return null;
   }
   if (slug.includes('gpt-oss')) return 'gpt-oss-120b';
   // Gemini 4 tiers keep their element name in internal ids, e.g. gemini-pro-orchestrator-neon.

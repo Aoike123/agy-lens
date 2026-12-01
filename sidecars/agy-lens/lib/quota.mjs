@@ -251,6 +251,22 @@ function splitParenVariant(name) {
   return base && variant ? { base, variant } : null;
 }
 
+const isOrchestratorWord = (s) => /^orchestrator$/i.test(String(s || '').trim());
+const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function orchestratorTarget(m) {
+  const pv = splitParenVariant(m?.display_name);
+  if (!pv || !isOrchestratorWord(pv.base)) return null;
+  const target = pv.variant.trim().toLowerCase();
+  if (!target || Object.prototype.hasOwnProperty.call(EFFORT_RANK, target)) return null;
+  return target;
+}
+
+function targetMatchesAny(target, texts) {
+  const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(target)}(?:$|[^a-z0-9])`, 'i');
+  return texts.some((t) => typeof t === 'string' && re.test(t));
+}
+
 function familySlug(name, fallbackId) {
   const s = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   return s || fallbackId;
@@ -499,18 +515,55 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
 
   const summary = parseQuotaSummary(summaryResp, now);
   const summaryCats = Object.keys(summary.byCategory);
-  const summaryDescEntries = Object.entries(summary.byCategory)
-    .filter(([, e]) => e && typeof e.description === 'string' && e.description.trim())
-    .map(([cat, e]) => [cat, e.description.toLowerCase()]);
-  const memberNames = (m) => [
-    familyOf(fams, m.id)?.f?.display_name,
-    splitParenVariant(m.display_name)?.base,
-    m.display_name,
-  ].filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim().toLowerCase());
+  const summaryMemberEntries = [];
+  const summaryDescEntries = [];
+  for (const [cat, e] of Object.entries(summary.byCategory)) {
+    if (!e) continue;
+    if (Array.isArray(e.members) && e.members.length) {
+      summaryMemberEntries.push([cat, new Set(e.members), e.members]);
+    } else if (typeof e.description === 'string' && e.description.trim()) {
+      summaryDescEntries.push([cat, e.description.toLowerCase()]);
+    }
+  }
+  const memberNames = (m) => {
+    const out = [];
+    const seen = new Set();
+    const add = (s) => {
+      if (typeof s !== 'string') return;
+      const v = s.trim().toLowerCase();
+      if (!v || seen.has(v)) return;
+      seen.add(v);
+      out.push(v);
+    };
+    const famName = familyOf(fams, m.id)?.f?.display_name;
+    if (famName && !isOrchestratorWord(famName)) add(famName);
+    const pv = splitParenVariant(m.display_name);
+    if (pv && !isOrchestratorWord(pv.base) && !isOrchestratorWord(pv.variant)) add(pv.base);
+    add(m.display_name);
+    return out;
+  };
   const modelDescCat = (m) => {
-    if (isTabModel(m) || !summaryDescEntries.length) return null;
+    if (isTabModel(m)) return null;
     const names = memberNames(m);
-    if (!names.length) return null;
+    if (names.length && summaryMemberEntries.length) {
+      const exact = summaryMemberEntries
+        .filter(([, set]) => names.some((n) => set.has(n)))
+        .map(([cat]) => cat);
+      if (exact.length === 1) return exact[0];
+      if (exact.length > 1) return null;
+    }
+    const target = orchestratorTarget(m);
+    if (target && summaryMemberEntries.length) {
+      const exactTarget = summaryMemberEntries
+        .filter(([, set]) => set.has(target))
+        .map(([cat]) => cat);
+      if (exactTarget.length === 1) return exactTarget[0];
+      const byTarget = summaryMemberEntries
+        .filter(([, , list]) => targetMatchesAny(target, list))
+        .map(([cat]) => cat);
+      if (byTarget.length === 1) return byTarget[0];
+    }
+    if (!names.length || !summaryDescEntries.length) return null;
     const matches = summaryDescEntries
       .filter(([, desc]) => names.some((n) => desc.includes(n)))
       .map(([cat]) => cat);
@@ -575,16 +628,47 @@ export function parseQuota(statusResp, modelsResp, now = Date.now(), summaryResp
     }
   }
 
+  const liveStandaloneTexts = [];
+  const orchModels = [];
+  for (const m of byId.values()) {
+    if (!m.quota) continue;
+    const target = orchestratorTarget(m);
+    if (target) {
+      orchModels.push([m, target]);
+    } else if (isVisible(m)) {
+      liveStandaloneTexts.push(m.display_name, familyOf(fams, m.id)?.f?.display_name, m.id);
+    }
+  }
+  const orphanedOrchIds = new Set();
+  if (orchModels.length && liveStandaloneTexts.length) {
+    const matchedOrchs = orchModels.filter(([, target]) => targetMatchesAny(target, liveStandaloneTexts));
+    if (matchedOrchs.length > 0) {
+      const matchedSet = new Set(matchedOrchs.map(([m]) => m.id));
+      for (const [m] of orchModels) {
+        if (!matchedSet.has(m.id)) orphanedOrchIds.add(m.id);
+      }
+    }
+  }
+
   const claudeGroupCount = [...groups.values()].filter((g) => g.bucket === 'claude_gpt').length;
   const usedIds = new Map();
   const provRank = (x) => { const i = PROVIDER_ORDER.indexOf(x); return i < 0 ? 999 : i; };
   const pools = [...groups.values()].map((g) => {
+    const liveMembers = g.members.filter((m) => !orphanedOrchIds.has(m.id));
     const allowedList = g.summaryCat ? summary.byCategory[g.summaryCat]?.members : null;
     const allowed = Array.isArray(allowedList) && allowedList.length ? new Set(allowedList) : null;
-    const inGroup = (m) => !allowed || memberNames(m).some((n) => allowed.has(n));
-    let poolMembers = g.members.filter(inGroup);
-    if (allowed && !poolMembers.some(isVisible) && g.members.some(isVisible)) {
-      poolMembers = g.members;
+    const inGroup = (m) => {
+      if (!allowed) return true;
+      if (memberNames(m).some((n) => allowed.has(n))) return true;
+      if (isVisible(m)) {
+        const target = orchestratorTarget(m);
+        if (target && (allowed.has(target) || targetMatchesAny(target, allowedList))) return true;
+      }
+      return false;
+    };
+    let poolMembers = liveMembers.filter(inGroup);
+    if (allowed && !poolMembers.some(isVisible) && liveMembers.some(isVisible)) {
+      poolMembers = liveMembers;
     }
     const members = poolMembers.slice().sort((a, b) => rank(a) - rank(b) || (a.display_name || a.id).localeCompare(b.display_name || b.id));
     const shown = members.filter(isVisible);
@@ -1337,12 +1421,22 @@ export function recordQuotaCycles(quotaCyclesPath, quotaResult) {
   return ledger;
 }
 
-const quotaRawState = new Map(); // quotaRawPath -> { written, hasSummary }
+const quotaRawState = new Map(); // quotaRawPath -> { written, hasSummary, sig }
 
-function shouldWriteQuotaRaw(quotaRawPath, hasSummary, forceRaw = false) {
+function quotaRawSignature(statusResp, modelsResp, summaryResp) {
+  const modelIds = [...new Set([...listModels(modelsResp), ...listModels(statusResp)].map((m) => m.id))].sort();
+  const visibleIds = [...visibleModelIds(statusResp, modelsResp)].sort();
+  const summaryGroups = Object.entries(parseQuotaSummary(summaryResp).byCategory)
+    .map(([cat, entry]) => `${cat}:${entry.description || entry.label || ''}`)
+    .sort();
+  return JSON.stringify([modelIds, visibleIds, summaryGroups]);
+}
+
+function shouldWriteQuotaRaw(quotaRawPath, hasSummary, forceRaw = false, sig = '') {
   const st = quotaRawState.get(quotaRawPath);
   if (!st || !st.written || forceRaw || !existsSync(quotaRawPath)) return true;
   if (hasSummary && !st.hasSummary) return true;
+  if (sig && st.sig !== sig) return true;
   return false;
 }
 
@@ -1383,10 +1477,12 @@ export async function fetchQuota(optsOrForceRaw = {}) {
     const written = writeModelCatalog(catalogPath, modelsResp, statusResp, poolOverrides);
     if (written && onCatalogWritten) onCatalogWritten();
   }
-  if (quotaRawPath && shouldWriteQuotaRaw(quotaRawPath, !!summaryResp, forceRaw)) {
-    const st = quotaRawState.get(quotaRawPath) || { written: false, hasSummary: false };
+  const rawSig = quotaRawSignature(statusResp, modelsResp, summaryResp);
+  if (quotaRawPath && shouldWriteQuotaRaw(quotaRawPath, !!summaryResp, forceRaw, rawSig)) {
+    const st = quotaRawState.get(quotaRawPath) || { written: false, hasSummary: false, sig: '' };
     st.written = true;
     if (summaryResp) st.hasSummary = true;
+    st.sig = rawSig;
     quotaRawState.set(quotaRawPath, st);
     try {
       writeJsonAtomic(quotaRawPath, redact({

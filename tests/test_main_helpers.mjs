@@ -2203,3 +2203,104 @@ test('parseQuota prefers authoritative RetrieveUserQuotaSummary over stale/infer
   assert.equal(rSplit.pools[0].category, 'claude_opus');
   assert.equal('short_label' in rSplit.pools[0], false);
 });
+
+test('parseQuota prunes orphaned Orchestrator wrappers, stops worker leaks, and keeps Claude Orchestrators in Claude pools', () => {
+  const G_NEW = { remainingFraction: 0.1, resetTime: '2026-12-03T07:01:48Z' };
+  const C_NEW = { remainingFraction: 0.23, resetTime: '2026-12-04T01:22:25Z' };
+  const liveModels = {
+    response: {
+      models: {
+        'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', quotaInfo: G_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-4-carbon-high': { displayName: 'Gemini 4 Carbon (High)', quotaInfo: G_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-4-hydrogen-high': { displayName: 'Gemini 4 Hydrogen (High)', quotaInfo: G_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-flash-worker-agy': { displayName: 'Gemini 4 Hydrogen (Orchestrator)', quotaInfo: G_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-pro-orchestrator-neon': { displayName: 'Orchestrator (Neon)', quotaInfo: G_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-pro-orchestrator': { displayName: 'Orchestrator (Carbon)', quotaInfo: G_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-pro-orchestrator-argon': { displayName: 'Orchestrator (Argon)', quotaInfo: G_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)', quotaInfo: C_NEW, modelProvider: 'MODEL_PROVIDER_ANTHROPIC' },
+        'claude-sonnet-5-5-high': { displayName: 'Claude Sonnet 5.5 (High)', quotaInfo: C_NEW, modelProvider: 'MODEL_PROVIDER_ANTHROPIC' },
+        'claude-opus-5-5-orchestrator': { displayName: 'Orchestrator (Claude Opus 5.5)', quotaInfo: C_NEW, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'orchestrator-opus': { displayName: 'Orchestrator (Opus)', quotaInfo: C_NEW },
+      },
+      agentModelSorts: [{
+        groups: [{
+          modelIds: [
+            'gemini-4-neon-high',
+            'gemini-4-carbon-high',
+            'gemini-4-hydrogen-high',
+            'gemini-pro-orchestrator-neon',
+            'gemini-pro-orchestrator',
+            'gemini-pro-orchestrator-argon',
+            'claude-opus-5-5-high',
+            'claude-sonnet-5-5-high',
+            'claude-opus-5-5-orchestrator',
+            'orchestrator-opus',
+          ],
+        }],
+      }],
+    },
+  };
+  const liveSummary = {
+    response: {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)',
+          buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.1, resetTime: '2026-12-03T07:01:48Z' }],
+        },
+        {
+          displayName: 'Claude and GPT models',
+          description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+          buckets: [{ bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.23, resetTime: '2026-12-04T01:22:25Z' }],
+        },
+      ],
+    },
+  };
+
+  const r = parseQuota(null, liveModels, NOW, liveSummary);
+  const gem = r.pools.find((p) => p.category === 'gemini');
+  const claude = r.pools.find((p) => p.category === 'claude_gpt');
+  assert.ok(gem && claude);
+
+  const gemIds = [...gem.models, ...gem.hidden_models].map((m) => m.id);
+  assert.ok(!gemIds.includes('gemini-pro-orchestrator-argon'), 'retired Argon wrapper pruned');
+  assert.ok(!gemIds.includes('gemini-flash-worker-agy'), 'internal worker does not leak into hidden_models');
+  assert.ok(!gemIds.includes('claude-opus-5-5-orchestrator'), 'Claude Opus Orchestrator never routes to gemini');
+  assert.ok(!gemIds.includes('orchestrator-opus'), 'short Orchestrator (Opus) never routes to gemini');
+  assert.deepEqual(gem.hidden_models, []);
+  const orchFam = gem.families.find((f) => f.id === 'orchestrator');
+  assert.deepEqual(orchFam, { id: 'orchestrator', display_name: 'Orchestrator', levels: ['Neon', 'Carbon'] });
+
+  const claudeIds = claude.models.map((m) => m.id);
+  assert.ok(claudeIds.includes('claude-opus-5-5-orchestrator'));
+  assert.ok(claudeIds.includes('orchestrator-opus'));
+
+  // Split Opus / Sonnet pools keep Claude Opus Orchestrators in claude_opus.
+  const splitClaudeSummary = {
+    response: {
+      groups: [
+        liveSummary.response.groups[0],
+        {
+          displayName: 'Claude Opus models',
+          description: 'Models within this group: Claude Opus 5.5',
+          buckets: [{ bucketId: 'opus-weekly', window: 'weekly', remainingFraction: 0.2, resetTime: '2026-12-04T01:22:25Z' }],
+        },
+        {
+          displayName: 'Claude Sonnet models',
+          description: 'Models within this group: Claude Sonnet 5.5',
+          buckets: [{ bucketId: 'sonnet-weekly', window: 'weekly', remainingFraction: 0.6, resetTime: '2026-12-04T01:22:25Z' }],
+        },
+      ],
+    },
+  };
+  const rSplit = parseQuota(null, liveModels, NOW, splitClaudeSummary);
+  const opusPool = rSplit.pools.find((p) => p.category === 'claude_opus');
+  assert.ok(opusPool);
+  assert.ok(opusPool.models.some((m) => m.id === 'claude-opus-5-5-orchestrator'));
+  assert.ok(opusPool.models.some((m) => m.id === 'orchestrator-opus'));
+
+  // buildModelCatalog classifies short Orchestrator (Opus) into Claude / claude_gpt.
+  const cat = buildModelCatalog(liveModels);
+  assert.equal(cat['orchestrator-opus'].pool, 'claude_gpt');
+  assert.equal(cat['claude-opus-5-5-orchestrator'].pool, 'claude_gpt');
+});

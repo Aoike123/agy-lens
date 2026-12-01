@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.8.5] - 2026-12-01
+
+### Fixed
+
+- **Orchestrator pool routing, orphan pruning, and internal worker isolation** (`sidecars/agy-lens/lib/quota.mjs`, `sidecars/agy-lens/lib/catalog.mjs`, `sidecars/agy-lens/lib/pricing.mjs`, `sidecars/agy-lens/web/format.js`): stopped stripping `"Orchestrator"` to a bare name so `Orchestrator (Claude Opus 5.5)` / `Orchestrator (Opus)` / `orchestrator-sonnet` route to `claude_gpt` (or split Opus/Sonnet pools) with Claude pricing instead of falling into `gemini`, prevented internal execution workers such as `Gemini 4 Hydrogen (Orchestrator)` from leaking into `hidden_models`, pruned orphaned `Orchestrator (<Target>)` wrappers whose standalone target model was retired (e.g. `Orchestrator (Argon)`), and refreshed `quota-raw.json` whenever the language server's model roster or summary groups change.
+
 ## [2.8.4] - 2026-12-01
 
 ### Fixed

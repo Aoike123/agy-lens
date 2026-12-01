@@ -293,7 +293,7 @@ export function clampPct(v) {
 
 export function inferPool(id) {
   const s = String(id || '').toLowerCase();
-  if (s.includes('claude') || s.includes('anthropic') || s.includes('gpt') || s.includes('openai')) return 'claude_gpt';
+  if (s.includes('claude') || s.includes('anthropic') || s.includes('gpt') || s.includes('openai') || /(?:^|[^a-z0-9])(?:opus|sonnet|haiku)(?:$|[^a-z0-9])/.test(s)) return 'claude_gpt';
   if (s.includes('gemini') || s.includes('orchestrator')) return 'gemini';
   return 'other';
 }

@@ -432,6 +432,9 @@ test('i18n.js, format.js, and buildShareCardSvg have zero browser global referen
   assert.equal(formatMod.esc('<a&"b\'>'), '&lt;a&amp;&quot;b&#39;&gt;');
   assert.equal(formatMod.pctText(0.045), '4.5%');
   assert.equal(formatMod.inferPool('claude-sonnet-4-6'), 'claude_gpt');
+  assert.equal(formatMod.inferPool('Orchestrator (Opus)'), 'claude_gpt');
+  assert.equal(formatMod.inferPool('orchestrator-claude-opus-5-5'), 'claude_gpt');
+  assert.equal(formatMod.inferPool('Orchestrator (Neon)'), 'gemini');
   assert.equal(formatMod.inferPool('gemini-2.5-pro'), 'gemini');
   assert.equal(formatMod.fmtDuration(NaN), '—');
   assert.equal(formatMod.fmtDuration(Infinity), '—');

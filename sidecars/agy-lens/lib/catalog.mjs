@@ -23,6 +23,7 @@ export const EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'
 export const WORD_LABELS = { gpt: 'GPT', oss: 'OSS' };
 
 export const PROVIDER_ORDER = ['Gemini', 'Claude', 'GPT-OSS', 'OpenAI'];
+const CLAUDE_TIER_RE = /(?:^|[^a-z0-9])(?:opus|sonnet|haiku)(?:$|[^a-z0-9])/i;
 export const PROVIDER_LABELS = {
   ANTHROPIC: 'Claude',
   GOOGLE: 'Gemini',
@@ -67,7 +68,7 @@ export function modelConfigData(resp) {
 export function providerName(m) {
   const p = String(m?.provider || '').toUpperCase();
   const text = `${m?.id || ''} ${m?.display_name || ''}`.toLowerCase();
-  if (p.includes('ANTHROPIC') || /claude/.test(text)) return 'Claude';
+  if (p.includes('ANTHROPIC') || /claude/.test(text) || CLAUDE_TIER_RE.test(text)) return 'Claude';
   if (/gpt-oss|gpt_oss/.test(text)) return 'GPT-OSS';
   if (p.includes('OPENAI') || /\bgpt/.test(text)) return 'OpenAI';
   if (p.includes('GOOGLE') || /gemini/.test(text)) return 'Gemini';
@@ -212,7 +213,7 @@ export function modelPool(id, catalog = null) {
   }
   const s = String(id || '').trim().toLowerCase();
   if (!s || s === 'unknown' || s.startsWith('tab_')) return 'other';
-  if (s.includes('claude') || s.includes('anthropic') || s.includes('gpt') || s.includes('openai')) return 'claude_gpt';
+  if (s.includes('claude') || s.includes('anthropic') || s.includes('gpt') || s.includes('openai') || CLAUDE_TIER_RE.test(s)) return 'claude_gpt';
   if (s.includes('gemini') || s.includes('orchestrator')) return 'gemini';
   return 'other';
 }

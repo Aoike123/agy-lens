@@ -1375,6 +1375,7 @@ test('ScannerTest: parseRoot, priceLookup, custom pricing file, modelPool, d7_by
       ['gemini-pro-orchestrator-neon', [3.0, 15.0, 0.15]],
       ['gemini-flash-worker-agy', [0.75, 3.75, 0.075]],
       ['orchestrator-claude-opus-9', [5.0, 25.0, 0.5]],
+      ['orchestrator-opus', [5.0, 25.0, 0.5]],
       ['gemini-5-flash', [0.75, 3.75, 0.075]],
       ['gemini-5-ultra', [2.0, 12.0, 0.2]],
     ]) {
@@ -1438,6 +1439,9 @@ test('ScannerTest: parseRoot, priceLookup, custom pricing file, modelPool, d7_by
       ['gemini-pro-orchestrator-neon', 'gemini'],
       ['Orchestrator (Neon)', 'gemini'],
       ['Orchestrator (Claude Opus 5.5)', 'claude_gpt'],
+      ['Orchestrator (Opus)', 'claude_gpt'],
+      ['orchestrator-opus', 'claude_gpt'],
+      ['orchestrator-sonnet', 'claude_gpt'],
       ['claude-opus-5-5-medium', 'claude_gpt'],
       ['gpt-oss-120b-medium', 'claude_gpt'],
       ['openai/gpt-4o', 'claude_gpt'],
