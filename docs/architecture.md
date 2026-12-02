@@ -36,8 +36,7 @@ sidecars/agy-lens/
 scripts/
   build-release.mjs              builds dist/agy-lens.zip with only runtime files
   install.sh, install.ps1        one-line installers
-  render-screenshots.mjs         regenerates docs/img from synthetic fixtures
-tests/                           node:test unit suites, tests/e2e/ end-to-end suite, tests/fixtures/
+  render-screenshots.mjs         regenerates docs/img from synthetic data
 ```
 
 Everything runs on the Node.js 24 that ships inside Antigravity 2.0. There are no npm dependencies and no Python.

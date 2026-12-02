@@ -7,7 +7,7 @@ Reads art-src/roster.json and writes sidecars/agy-lens/share-art/:
   arenas/<id>.png                     resampled onto the 400x210 native grid (native-arena.py)
 
 Usage: python scripts/share-art/pack-share-assets.py [--step 6] [--only knight]
-Needs Pillow (see requirements.txt). Re-run after any art-src change; `npm test` checks the output.
+Needs Pillow (see requirements.txt). Re-run after any art-src change.
 """
 import argparse
 import io

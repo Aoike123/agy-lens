@@ -165,8 +165,6 @@ No. Dollar figures use public API list prices (`≈` marks same-family preview e
 Issues and pull requests are welcome, in English or Chinese. The architecture, data sources and protocol notes are in [docs/architecture.md](docs/architecture.md); the dev setup is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
-node --test tests/*.mjs          # unit tests
-node tests/e2e/run.mjs           # end-to-end suite
 node scripts/build-release.mjs   # build dist/agy-lens.zip
 ```
 

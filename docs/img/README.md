@@ -1,7 +1,7 @@
 # Images
 
-Every image here is rendered by `node scripts/render-screenshots.mjs` from synthetic, sanitized data
-(`tests/fixtures/panel-fixtures.json`). No real conversation titles, account data or local paths appear in them.
+Every image here is rendered by `node scripts/render-screenshots.mjs` from synthetic, sanitized data.
+No real conversation titles, account data or local paths appear in them.
 Re-run the script after UI changes; it needs Node.js 24+ and a local Chrome or Edge.
 
 | File | Size | Used in |

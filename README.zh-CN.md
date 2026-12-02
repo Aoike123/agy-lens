@@ -165,8 +165,6 @@ npx github:Aoike123/agy-lens --json   # 机器可读输出
 欢迎用中文或英文提交 Issue 和 Pull Request。架构、数据来源和协议说明见 [docs/architecture.md](docs/architecture.md)，开发环境见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ```bash
-node --test tests/*.mjs          # 单元测试
-node tests/e2e/run.mjs           # 端到端测试
 node scripts/build-release.mjs   # 构建 dist/agy-lens.zip
 ```
 

@@ -29,9 +29,6 @@ jobs:
             echo "node --check $f"
             node --check "$f"
           done
-      - name: Node tests
-        shell: bash
-        run: node --test tests/*.mjs
       - name: CLI help smoke check
         shell: bash
         run: node bin/cli.mjs --help

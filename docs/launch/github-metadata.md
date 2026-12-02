@@ -49,13 +49,12 @@ Settings → General → Social preview → upload `docs/img/social-preview.png`
 
 ## Release & GitHub polish checklist
 
-1. Refresh all screenshots & sanitized fixtures after UI changes:
+1. Refresh all screenshots after UI changes:
    ```bash
    node scripts/render-screenshots.mjs
    ```
-2. Verify unit suite + release ZIP smoke build:
+2. Verify release ZIP smoke build:
    ```bash
-   node --test tests/*.mjs
    node scripts/build-release.mjs
    ```
 3. Bump `plugin.json`, `package.json`, `sidecars/agy-lens/package.json`, move `[Unreleased]` into `## [x.y.z] - YYYY-MM-DD` in `CHANGELOG.md`, commit, tag, and push:

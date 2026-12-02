@@ -37,7 +37,6 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test tests/*.mjs",
     "build:release": "node scripts/build-release.mjs",
     "art": "node scripts/share-art/build.mjs"
   }

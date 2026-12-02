@@ -14,25 +14,17 @@
  *
  * Usage: node scripts/render-screenshots.mjs [--chrome PATH] [--keep]
  * Output: docs/img/{en,zh}/{overview,quota,history,share-card}.png, docs/img/hero-{en,zh}.png,
- *         docs/img/social-preview.png, tests/fixtures/panel-fixtures.json
+ *         docs/img/social-preview.png
  */
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateSync, inflateSync } from 'node:zlib';
 
-import {
-  createConvDb,
-  createSummariesDb,
-  pbField,
-  pbGroup,
-  pbTiming,
-  pbTs,
-  pbUsage,
-} from '../tests/e2e/lib/pb-db-builder.mjs';
 import { writeModelCatalog } from '../sidecars/agy-lens/lib/catalog.mjs';
 import { buildReport } from '../sidecars/agy-lens/lib/context.mjs';
 import { defaultRoots, scan } from '../sidecars/agy-lens/lib/history.mjs';
@@ -82,6 +74,131 @@ function findChrome() {
 }
 
 // --- 1. synthetic data ---------------------------------------------------------
+
+const UTF8 = new TextEncoder();
+
+function pbVarint(n) {
+  let v = typeof n === 'bigint' ? n : BigInt.asUintN(64, BigInt(Math.trunc(n)));
+  const out = [];
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  out.push(Number(v));
+  return new Uint8Array(out);
+}
+
+function pbConcat(...parts) {
+  const bufs = parts.filter((p) => p && p.length);
+  let total = 0;
+  for (const b of bufs) total += b.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const b of bufs) {
+    out.set(b, off);
+    off += b.length;
+  }
+  return out;
+}
+
+function pbField(fieldNum, val) {
+  if (val === null || val === undefined) return new Uint8Array(0);
+  if (typeof val === 'number' || typeof val === 'bigint') {
+    const signed = typeof val === 'bigint' ? BigInt.asUintN(64, val) : BigInt.asUintN(64, BigInt(Math.trunc(val)));
+    return pbConcat(pbVarint(BigInt(fieldNum) << 3n), pbVarint(signed));
+  }
+  const bytes = typeof val === 'string' ? UTF8.encode(val) : val;
+  return pbConcat(pbVarint((BigInt(fieldNum) << 3n) | 2n), pbVarint(bytes.length), bytes);
+}
+
+const pbTs = (epochSec) => pbField(1, pbField(1, Math.trunc(epochSec)));
+const pbDuration = (sec, nanos = 0) => pbConcat(pbField(1, sec), nanos ? pbField(2, nanos) : null);
+const pbTiming = (ttft = null, stream = null) => pbConcat(
+  ttft ? pbField(11, pbDuration(ttft[0], ttft[1] || 0)) : null,
+  stream ? pbField(12, pbDuration(stream[0], stream[1] || 0)) : null,
+);
+const pbUsage = ({ inp = 0, out = 0, cache = 0, think = 0, resp = 0 } = {}) => pbConcat(
+  inp ? pbField(2, inp) : null,
+  out ? pbField(3, out) : null,
+  cache ? pbField(5, cache) : null,
+  think ? pbField(9, think) : null,
+  resp ? pbField(10, resp) : null,
+);
+const pbGroup = (tokenType, tokens, children = [], name = 'group') => pbConcat(
+  pbField(1, name),
+  pbField(2, tokenType),
+  pbField(4, tokens),
+  ...children.map(([n, t]) => pbField(5, pbConcat(pbField(1, n), pbField(3, t)))),
+);
+
+function pbGenMetadata({
+  groups = [],
+  maxContext = 1_000_000,
+  usage = new Uint8Array(0),
+  checkpointIndex = -1,
+  model = 'claude-opus-4-6',
+  displayName = 'Claude Opus 4.6',
+  responseModel = '',
+  timing = new Uint8Array(0),
+  ttft = null,
+  stream = null,
+} = {}) {
+  const cwm = pbConcat(pbField(1, 0), pbField(3, pbConcat(...groups.map((g) => pbField(1, g)))), pbField(4, maxContext));
+  const chatStart = pbConcat(pbField(2, checkpointIndex), pbField(10, cwm));
+  const combinedTiming = timing && timing.length ? timing : pbTiming(ttft, stream);
+  const chat = pbConcat(
+    usage && usage.length ? pbField(4, usage) : null,
+    pbField(9, chatStart),
+    responseModel ? pbField(19, responseModel) : null,
+    displayName ? pbField(21, displayName) : null,
+    combinedTiming,
+  );
+  return pbConcat(pbField(1, chat), model ? pbField(3, pbField(28, model)) : null);
+}
+
+function createConvDb(dbPath) {
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec(
+    'CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, '
+    + 'has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, '
+    + 'task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0, PRIMARY KEY (idx));'
+    + 'CREATE TABLE gen_metadata (idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx));',
+  );
+  let idx = 0;
+  let gIdx = 0;
+  return {
+    step(stepType, opts = {}) {
+      const { metadata = new Uint8Array(0), payloadField = null, payload = new Uint8Array(0), status = 3 } = opts;
+      const pb = pbConcat(
+        pbField(1, stepType),
+        pbField(4, status),
+        metadata && metadata.length ? pbField(5, metadata) : null,
+        payloadField ? pbField(payloadField, payload) : null,
+      );
+      db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)').run(
+        idx++, stepType, status, metadata, pb,
+      );
+    },
+    generation(opts = {}) {
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(gIdx++, pbGenMetadata(opts));
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+
+function createSummariesDb(dbPath, rows = []) {
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text, preview text, agent_name text);');
+  const stmt = db.prepare('INSERT INTO conversation_summaries (conversation_id, title, preview, agent_name) VALUES (?, ?, ?, ?)');
+  for (const r of rows) {
+    stmt.run(r.conversation_id ?? r.id ?? '', r.title ?? '', r.preview ?? '', r.agent_name ?? '');
+  }
+  db.close();
+}
 
 // Deterministic PRNG so re-renders are stable.
 let seed = 20261122;
@@ -739,10 +856,8 @@ async function main() {
     const fixtures = { report, quota, history, pricing };
     const fixturesJson = JSON.stringify(fixtures, null, 1);
     if (/[A-Za-z]:\\\\|\/Users\/|\/home\/|agy-lens-shots-/i.test(fixturesJson)) {
-      throw new Error('fixtures contain a local path; refusing to write them');
+      throw new Error('fixtures contain a local path; refusing to render screenshots');
     }
-    mkdirSync(join(ROOT, 'tests', 'fixtures'), { recursive: true });
-    writeFileSync(join(ROOT, 'tests', 'fixtures', 'panel-fixtures.json'), `${fixturesJson}\n`, 'utf8');
 
     const out = {};
     for (const lang of ['en', 'zh']) {
