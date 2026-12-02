@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.8.8] - 2026-12-02
+
+### Fixed
+
+- **Include cache-read tokens in all total token metrics** (`sidecars/agy-lens/lib/{context,history}.mjs`, `sidecars/agy-lens/web/i18n.js`, `sidecars/agy-lens/web/views/{history,overview,share-card,share-styles,share-game}.js`): aligned History (`Totals`, `By session`, `Session list`, and `By model`), Overview (`This conversation` and `session.total_tokens`), conversation-level model sorting, and all 5 editorial Share Card styles (+ role-card effective-model / achievement / novel-equivalent metrics) with CLI and activity heatmaps by counting `input + output + cache_read` (`allTok`), adding the `seg-cache` segment to session/project usage bars and legends, and updating EN/ZH labels to `including cache reads` / `含缓存读取`.
+
 ## [2.8.7] - 2026-12-01
 
 ### Fixed

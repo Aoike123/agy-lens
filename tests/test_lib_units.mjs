@@ -690,7 +690,7 @@ test('ReportTest: speed aggregation, null speed, >50 gen session, mtime fallback
     const sess = (await buildReport({ dbPath: p4 })).session;
     assert.equal(sess.calls, 63);
     assert.deepEqual([sess.input, sess.output, sess.cache_read, sess.thinking], [2060, 460, 4000, 0]);
-    assert.equal(sess.total_tokens, 2520);
+    assert.equal(sess.total_tokens, 6520);
     assert.equal(sess.cache_hit_pct, roundN((4000 / 6060) * 100, 1));
     assert.equal(sess.est_cost_usd, 0.0115);
     assert.equal(sess.cost_partial, true);
@@ -1144,7 +1144,7 @@ test('ScannerTest: by_model, display-only resolution, by_conversation details, d
     assert.equal(Array.from(cNew.title).length, TITLE_MAX);
     assert.ok(cNew.title.endsWith('…'));
     assert.equal(cNew.model, 'claude-sonnet-4-5'); // highest total incl. cache
-    assert.deepEqual(cNew.by_model.map((m) => m.model), ['internal-x', 'claude-sonnet-4-5']); // sorted by input+output
+    assert.deepEqual(cNew.by_model.map((m) => m.model), ['claude-sonnet-4-5', 'internal-x']); // sorted by total incl. cache
     assert.equal(cNew.cost_partial, true);
     assert.equal(cTitled.est_cost_usd, null);
     assert.equal(cOld.cost_partial, false);
@@ -4183,8 +4183,11 @@ test('HistoryTotalsWeekly: periodCostByPool, periodWeeklySummary & renderTotalsH
     },
   };
 
-  // Single-pool today view (zh & en): shows ≈ 3.8%, neutral pool + status, no .hero-weekly-pools strip, no .wbar/.wcycles.
+  // Single-pool today view (zh & en): shows cache-inclusive total, ≈ 3.8%, neutral pool + status, no .hero-weekly-pools strip, no .wbar/.wcycles.
   const zhToday = renderTotalsHeroHtml(historyData, { period: 'today', quotaData: liveQuota, t: tZh, lang: 'zh' });
+  assert.ok(zhToday.includes('120.9M'));
+  assert.ok(zhToday.includes('含缓存读取'));
+  assert.ok(!zhToday.includes('不含缓存'));
   assert.ok(zhToday.includes('≈ 3.8%'));
   assert.ok(zhToday.includes('Gemini · 官方同步'));
   assert.ok(!zhToday.includes('txt-warn') && !zhToday.includes('txt-crit'));
@@ -4192,6 +4195,9 @@ test('HistoryTotalsWeekly: periodCostByPool, periodWeeklySummary & renderTotalsH
   assert.ok(!zhToday.includes('class="wbar') && !zhToday.includes('class="wcycles'));
 
   const enToday = renderTotalsHeroHtml(historyData, { period: 'today', quotaData: liveQuota, t: tEn, lang: 'en' });
+  assert.ok(enToday.includes('120.9M'));
+  assert.ok(enToday.includes('including cache reads'));
+  assert.ok(!enToday.includes('excluding cache'));
   assert.ok(enToday.includes('≈ 3.8%'));
   assert.ok(enToday.includes('Gemini · Live'));
 

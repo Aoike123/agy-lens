@@ -1332,7 +1332,7 @@ test('bundled /app.js executes in mocked browser VM (en-US & opaque zh-CN) witho
         recent: [{ streaming_tps: 82.1, e2e_tps: 61.0, ttft_sec: 0.52, output_tokens: 420 }],
         by_model: [],
       },
-      session: { calls: 2, input: 18000, output: 4200, cache_read: 30000, total_tokens: 22200, est_cost_usd: 0.08, d7_tokens: 22200 },
+      session: { calls: 2, input: 18000, output: 4200, cache_read: 30000, total_tokens: 52200, est_cost_usd: 0.08, d7_tokens: 22200 },
       updatedAt: '2026-11-22T04:00:00Z',
     },
     '/api/quota': {

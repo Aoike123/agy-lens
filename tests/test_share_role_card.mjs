@@ -479,6 +479,7 @@ test('multi-style share cards, Day/Night themes across all 6 styles, pure-Node W
   // Sanitizer guards empty/degenerate inputs without throwing
   const emptySan = sanitizeShareCardInput({ totals: null, by_model: null, daily: null });
   assert.equal(emptySan.totals.totalNew, 0);
+  assert.equal(emptySan.totals.totalTokens, 0);
   assert.equal(emptySan.models.length, 0);
 
   // Pixel Role nickname fit across all 13 classes in en and zh for GlassCraft and 8-char CJK
@@ -590,7 +591,7 @@ test('v13 poster resilience: visual-width truncation, wide cost scaling, centere
       ],
       daily: singleDayDaily,
     }, 0);
-    assert.ok(fullTxtSvg.includes('781.6M'), `${style} must display full 781.6M hero total`);
+    assert.ok(fullTxtSvg.includes('10.5B'), `${style} must display full 10.5B hero total (incl. cache)`);
     assert.ok(fullTxtSvg.includes('Gemini 4 Hydrogen (High)'), `${style} must not truncate Gemini 4 Hydrogen (High)`);
     assert.ok(fullTxtSvg.includes('Gemini 4 Hydrogen (XHigh)'), `${style} must not truncate Gemini 4 Hydrogen (XHigh)`);
     assert.ok(fullTxtSvg.includes('Claude Opus 4.6 (Thinking)'), `${style} must not truncate Claude Opus 4.6 (Thinking)`);

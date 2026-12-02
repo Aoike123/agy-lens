@@ -673,7 +673,7 @@ function renderCelestialSvg({ sky, isDark, phase = 0, phaseRad = 0 }) {
 /** v11 Pure Procedural 8-Plane Chiaroscuro Alpine Print + Time-of-Day Sun/Clouds + Sculpted 3D Relief. */
 function renderFullBleedLandscape({
   W, H, periodKey, dailySlice, hourly, pal, t, normLang, txt,
-  heroText, heroY, heroSize, calls, convs, totalNew, hour, sky, phase = 0, phaseRad = 0,
+  heroText, heroY, heroSize, calls, convs, totalTokens, hour, sky, phase = 0, phaseRad = 0,
   costLeft = 520, leftWaistRight = 260, webglCutout = false,
 }) {
   const PAD = 36;
@@ -1145,7 +1145,7 @@ function renderFullBleedLandscape({
 
   // Case D Spatial Elevation Pins anchored dynamically along real Ridge 3 terrain with strict clearance below Waist
   const useLightInk = !pal.isDark && isAll;
-  const rightWaistLeft = Math.min(costLeft, 720 - textVisualUnits(activeSummary) * 13.5 * 0.58 - (totalNew > 0 ? 75 : 0));
+  const rightWaistLeft = Math.min(costLeft, 720 - textVisualUnits(activeSummary) * 13.5 * 0.58 - (totalTokens > 0 ? 75 : 0));
   const renderPin = ({ x, y, stemH, label, isPeak = false }) => {
     const minLblTop = isAll ? 404 : 514;
     const anchor = x < 210 ? 'start' : (x > 520 ? 'end' : 'middle');
@@ -1184,8 +1184,8 @@ function renderFullBleedLandscape({
     const lbl1 = peakTimeLbl ? `▲ ${fmtTok(maxTok)} · ${peakTimeLbl}` : `▲ ${fmtTok(maxTok)}`;
     pinsSvg += renderPin({ x: pk.x, y: pk.y, stemH: isAll ? 16 : 22, label: lbl1, isPeak: true });
   }
-  const avgCallStr = calls > 0 ? fmtTok(Math.round(totalNew / calls)) : '—';
-  const avgConvStr = convs > 0 ? fmtTok(Math.round(totalNew / convs)) : '—';
+  const avgCallStr = calls > 0 ? fmtTok(Math.round(totalTokens / calls)) : '—';
+  const avgConvStr = convs > 0 ? fmtTok(Math.round(totalTokens / convs)) : '—';
   const p2Candidates = [195, 495, 130, 585];
   let bestP2 = p2Candidates[0];
   let bestP2Dist = -1;
@@ -1193,7 +1193,7 @@ function renderFullBleedLandscape({
     const d = usedPinXs.length ? Math.min(...usedPinXs.map((ux) => Math.abs(cx - ux))) : 999;
     if (d > bestP2Dist) { bestP2Dist = d; bestP2 = cx; }
   }
-  if (!isAll && bestP2Dist >= 205 && totalNew > 0) {
+  if (!isAll && bestP2Dist >= 205 && totalTokens > 0) {
     const p2y = ridgeYAtX(p3, bestP2);
     const p2lbl = normLang === 'zh'
       ? `均次 ${avgCallStr} · 单对话 ${avgConvStr}`
@@ -1265,7 +1265,7 @@ export function buildShareCardSvg(input = {}, animPhase = 0) {
   const inp = safeNum(bucket.input);
   const out = safeNum(bucket.output);
   const cache = safeNum(bucket.cache_read);
-  const totalNew = inp + out;
+  const totalTokens = inp + out + cache;
   const calls = safeNum(bucket.calls);
   const convs = safeNum(bucket.conversations);
 
@@ -1297,7 +1297,7 @@ export function buildShareCardSvg(input = {}, animPhase = 0) {
   else if (dailySlice.length > 1) spanStr = `${dailySlice[0].date} – ${dailySlice[dailySlice.length - 1].date}`;
 
   // Monumental full-width Case A hero numerals with guaranteed full horizontal & right-edge legibility
-  const heroStr = fmtTok(totalNew);
+  const heroStr = fmtTok(totalTokens);
   const heroLen = heroStr.length;
   const rawHeroSize = heroLen <= 3 ? 304 : (heroLen === 4 ? 286 : (heroLen === 5 ? 226 : (heroLen === 6 ? 178 : 146)));
   const heroUnits = Math.max(1, textVisualUnits(heroStr));
@@ -1315,7 +1315,7 @@ export function buildShareCardSvg(input = {}, animPhase = 0) {
   const quipSize = quip && quipUnits * 21.5 * 0.56 > availQuipW
     ? Math.max(12.5, +(availQuipW / Math.max(1, quipUnits * 0.56)).toFixed(1))
     : 21.5;
-  const waistSub = normLang === 'zh' ? '算力年鉴 · 不含缓存' : 'COMPUTE ALMANAC';
+  const waistSub = normLang === 'zh' ? '算力年鉴 · 含缓存' : 'COMPUTE ALMANAC';
   const leftWaistRight = PAD + Math.max(
     textVisualUnits(waistSub) * 14 * 0.62,
     quip ? quipUnits * quipSize * 0.57 : 0,
@@ -1327,7 +1327,7 @@ export function buildShareCardSvg(input = {}, animPhase = 0) {
   const webglCutout = Boolean(src.webglCutout);
   const { defs, activeSummary, activeDailyCount, isAll, canvasSvg } = renderFullBleedLandscape({
     W, H, periodKey, dailySlice, hourly, pal, t, normLang, txt,
-    heroText: heroStr, heroY, heroSize, calls, convs, totalNew, hour, sky, phase, phaseRad,
+    heroText: heroStr, heroY, heroSize, calls, convs, totalTokens, hour, sky, phase, phaseRad,
     costLeft, leftWaistRight, webglCutout,
   });
 
@@ -1337,11 +1337,11 @@ export function buildShareCardSvg(input = {}, animPhase = 0) {
 
   // Asymmetric Mid-Waist Floating Editorial Anchors
   let paceStr = '';
-  if (periodKey !== 'today' && activeDailyCount > 0 && totalNew > 0) {
-    const perDay = fmtTok(Math.round(totalNew / activeDailyCount));
+  if (periodKey !== 'today' && activeDailyCount > 0 && totalTokens > 0) {
+    const perDay = fmtTok(Math.round(totalTokens / activeDailyCount));
     paceStr = normLang === 'zh' ? `日均 ${perDay}` : `${perDay}/DAY`;
-  } else if (periodKey === 'today' && calls > 0 && totalNew > 0) {
-    const perCall = fmtTok(Math.round(totalNew / calls));
+  } else if (periodKey === 'today' && calls > 0 && totalTokens > 0) {
+    const perCall = fmtTok(Math.round(totalTokens / calls));
     paceStr = normLang === 'zh' ? `均次 ${perCall}` : `${perCall}/CALL`;
   }
   const waistRightLine = paceStr ? `${activeSummary} · ${paceStr}` : activeSummary;
@@ -1355,7 +1355,7 @@ export function buildShareCardSvg(input = {}, animPhase = 0) {
   // Staggered Lower-Left: Pure Luxury Serif Diagonal Stepped Model Cascade (zero UI progress bars!)
   const topModels = models.slice(0, 4);
   const extraModels = Math.max(0, models.length - topModels.length);
-  const sumNew = models.reduce((acc, m) => acc + m.input + m.output, 0);
+  const sumTokens = models.reduce((acc, m) => acc + m.input + m.output + m.cache_read, 0);
   const few = topModels.length <= 3;
   const cascadeBaseY = isAll ? (few ? 690 : 682) : (few ? 684 : 672);
   const cascadePitch = few ? 48 : 40;
@@ -1369,10 +1369,10 @@ export function buildShareCardSvg(input = {}, animPhase = 0) {
       const rx = PAD + i * cascadeStepX;
       const y = cascadeBaseY + i * cascadePitch;
       const mName = truncateByWidth(m.name, 29.5);
-      const mNew = m.input + m.output;
-      const share = sumNew > 0 ? fmtPctNum((mNew / sumNew) * 100) : '0%';
+      const mTok = m.input + m.output + m.cache_read;
+      const share = sumTokens > 0 ? fmtPctNum((mTok / sumTokens) * 100) : '0%';
       const idxStr = String(i + 1).padStart(2, '0');
-      const metricPart = `${fmtTok(mNew)} · ${share}`;
+      const metricPart = `${fmtTok(mTok)} · ${share}`;
       const rowUnits = Math.max(1, textVisualUnits(`${idxStr} ${mName} — ${metricPart}`));
       const maxRowW = Math.max(360, (i >= 3 ? 520 : 668) - rx);
       const sz = rowUnits * baseFontSize * 0.53 > maxRowW

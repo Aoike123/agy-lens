@@ -30,7 +30,6 @@ import {
   mergeModels,
   MODEL_VISIBLE,
   modelWeeklyLabel,
-  newTok,
   num,
   parseDay,
   periodCostByPool,
@@ -97,7 +96,7 @@ export function collectProjectOptions(convs, t = createTranslator('en'), { useSu
       g.label = String(raw.project_name);
       g.outside = false;
     }
-    g.tokens += newTok(c);
+    g.tokens += allTok(c);
     g.count += 1;
   }
   return Array.from(groups.values()).sort((a, b) => {
@@ -186,12 +185,12 @@ export function groupConversationsByProject(topConvs, data, t = createTranslator
     g.convs.sort((a, b) => {
       const ta = withSubtree(a);
       const tb = withSubtree(b);
-      return newTok(tb) - newTok(ta) || tsOf(tb.last_at) - tsOf(ta.last_at) || String(a.id || '').localeCompare(String(b.id || ''));
+      return allTok(tb) - allTok(ta) || tsOf(tb.last_at) - tsOf(ta.last_at) || String(a.id || '').localeCompare(String(b.id || ''));
     });
   }
   return Array.from(map.values()).sort((a, b) => {
     if (a.outside !== b.outside) return a.outside ? 1 : -1;
-    return newTok(b) - newTok(a) || b._lastTs - a._lastTs || a.label.localeCompare(b.label);
+    return allTok(b) - allTok(a) || b._lastTs - a._lastTs || a.label.localeCompare(b.label);
   });
 }
 
@@ -307,8 +306,8 @@ export function renderTotalsHeroHtml(data, { period = 'd30', quotaData = null, p
     : '<div id="history-sync-note" class="sync-note" hidden></div>';
   return `${periodRowHtml(data, { period, pricingSyncing, t, lang })}${syncNote}
     <div class="hero">
-      <div class="fig num" title="${esc(fmtInt(newTok(p), lang))}">${fmtTok(newTok(p))}<span class="unit">${esc(t('tokens'))}</span></div>
-      <div class="sub num">${esc(t('exclCache'))} · ${esc(t('convsCount', fmtInt(p.conversations, lang)))}</div>
+      <div class="fig num" title="${esc(fmtInt(allTok(p), lang))}">${fmtTok(allTok(p))}<span class="unit">${esc(t('tokens'))}</span></div>
+      <div class="sub num">${esc(t('inclCache'))} · ${esc(t('convsCount', fmtInt(p.conversations, lang)))}</div>
     </div>
     <div class="hero-stats">
       <div><div class="lbl">${esc(t('legInput'))}</div><div class="v num" title="${esc(fmtInt(p.input, lang))}">${fmtTok(p.input)}</div></div>
@@ -351,7 +350,7 @@ function childrenOf(c, data) {
   if (!ids.length) return [];
   const idx = convIndex(data);
   return ids.map((id) => idx.get(id)).filter(Boolean)
-    .sort((a, b) => newTok(withSubtree(b)) - newTok(withSubtree(a)) || tsOf(withSubtree(b).last_at) - tsOf(withSubtree(a).last_at));
+    .sort((a, b) => allTok(withSubtree(b)) - allTok(withSubtree(a)) || tsOf(withSubtree(b).last_at) - tsOf(withSubtree(a).last_at));
 }
 
 function childListHtml(c, data, maxTok, ctx) {
@@ -404,9 +403,9 @@ function convDetailHtml(c, data, { tree = false, maxTok = 0, openKeys, t, lang }
     const tot = c.total;
     const subCostVal = isNum(tot.est_cost_usd) ? tot.est_cost_usd - num(own.est_cost_usd) : null;
     const subCost = fmtCost(subCostVal, { estimated: !!tot.cost_estimated, partial: !!tot.cost_partial && isNum(subCostVal) });
-    const subTok = newTok(tot) - newTok(own);
+    const subTok = Math.max(0, allTok(tot) - allTok(own));
     treeRows = `<div class="conv-models conv-tree"><div class="lbl">${esc(t('usageLevels'))}</div><ul class="mini">
-      <li><span>${esc(t('selfUsage'))}</span><span class="num dim">${fmtTok(newTok(own))}${ownCost ? ` · ${esc(ownCost)}` : ''}</span></li>
+      <li><span>${esc(t('selfUsage'))}</span><span class="num dim">${fmtTok(allTok(own))}${ownCost ? ` · ${esc(ownCost)}` : ''}</span></li>
       <li><span>${esc(t('subagentsUsage', fmtInt(subN, lang)))}</span><span class="num dim">${fmtTok(subTok)}${subCost ? ` · ${esc(subCost)}` : ''}</span></li>
     </ul></div>`;
   }
@@ -422,7 +421,7 @@ function convDetailHtml(c, data, { tree = false, maxTok = 0, openKeys, t, lang }
     ? `<div class="conv-models"><div class="lbl">${esc(subN > 0 ? t('byModelSelf') : t('byModel'))}</div><ul class="mini">${mergedModels.map((m) => {
       const mc = fmtCost(m.est_cost_usd, { estimated: m.cost_estimated, partial: m.cost_partial && isNum(m.est_cost_usd) });
       return `<li><span class="ellipsis" title="${esc(m.ids.join(', ') || m.name)}">${esc(m.name)}</span>
-        <span class="num dim">${fmtTok(newTok(m))}${mc ? ` · ${esc(mc)}` : ` · ${esc(t('calls', fmtInt(m.calls, lang)))}`}</span></li>`;
+        <span class="num dim">${fmtTok(allTok(m))}${mc ? ` · ${esc(mc)}` : ` · ${esc(t('calls', fmtInt(m.calls, lang)))}`}</span></li>`;
     }).join('')}</ul></div>`
     : '';
   return `<div class="conv-detail">
@@ -459,7 +458,7 @@ function convItemHtml(raw, i, maxTok, data, { tree = false, parentTitle = '', sh
   const agentTag = raw.agent && raw.agent !== 'self' && raw.parent_id && !title.startsWith('@') ? `@${raw.agent}` : '';
   const parentBit = parentTitle ? t('subagentOf', parentTitle) : '';
   const treeTag = subN > 0
-    ? (tree ? t('inclSubs', fmtInt(subN, lang)) : t('treeTotal', fmtInt(subN, lang), fmtCost(raw.total.est_cost_usd, { estimated: !!raw.total.cost_estimated }) || fmtTok(newTok(raw.total))))
+    ? (tree ? t('inclSubs', fmtInt(subN, lang)) : t('treeTotal', fmtInt(subN, lang), fmtCost(raw.total.est_cost_usd, { estimated: !!raw.total.cost_estimated }) || fmtTok(allTok(raw.total))))
     : '';
   const subLeft = [projTag, agentTag, parentBit, c.display_name || c.model, treeTag, fmtAgo(c.last_at, lang)].filter(Boolean).join(' · ');
   const wTag = convWeeklyLabel(c, {
@@ -479,14 +478,14 @@ function convItemHtml(raw, i, maxTok, data, { tree = false, parentTitle = '', sh
   let bar = '';
   if (maxTok > 0) {
     const seg = (v, cls) => (v > 0 ? `<span class="${cls}" style="width:${(v / maxTok * 100).toFixed(2)}%"></span>` : '');
-    bar = `<div class="hbar conv-bar">${seg(num(c.input), 'seg-in')}${seg(num(c.output), 'seg-out')}</div>`;
+    bar = `<div class="hbar conv-bar">${seg(num(c.input), 'seg-in')}${seg(num(c.cache_read), 'seg-cache')}${seg(num(c.output), 'seg-out')}</div>`;
   }
   return `<li class="conv-item"><details data-key="${esc(key)}"${openKeys && openKeys.has(key) ? ' open' : ''}>
     <summary class="conv-sum">
       <div class="conv-top">
         ${CHEV}
         <span class="conv-title-wrap"><span class="conv-title ellipsis${muted ? ' dim' : ''}" title="${esc(shown)}">${esc(shown)}</span>${subBadge}</span>
-        <span class="conv-val num" title="${esc(fmtInt(newTok(c), lang))}">${fmtTok(newTok(c))}</span>
+        <span class="conv-val num" title="${esc(fmtInt(allTok(c), lang))}">${fmtTok(allTok(c))}</span>
       </div>
       <div class="conv-meta"><span class="ellipsis">${esc(subLeft)}</span><span class="num">${esc(rightBits.join(' · '))}</span></div>
       ${bar}
@@ -498,7 +497,7 @@ function convItemHtml(raw, i, maxTok, data, { tree = false, parentTitle = '', sh
 function projectItemHtml(proj, maxProjTok, data, { forceOpen = false, openKeys, t, lang } = {}) {
   const pKey = `proj:${proj.key}`;
   const isOpen = forceOpen || (openKeys && openKeys.has(pKey));
-  const maxConvTok = Math.max(1, newTok(withSubtree(proj.convs[0])));
+  const maxConvTok = Math.max(1, allTok(withSubtree(proj.convs[0])));
   const wTag = convWeeklyLabel(proj, {
     compact: true,
     weeklyValueUsd: (data && data.weekly_value_usd) || null,
@@ -518,7 +517,7 @@ function projectItemHtml(proj, maxProjTok, data, { forceOpen = false, openKeys, 
   let bar = '';
   if (maxProjTok > 0) {
     const seg = (v, cls) => (v > 0 ? `<span class="${cls}" style="width:${(v / maxProjTok * 100).toFixed(2)}%"></span>` : '');
-    bar = `<div class="hbar conv-bar">${seg(num(proj.input), 'seg-in')}${seg(num(proj.output), 'seg-out')}</div>`;
+    bar = `<div class="hbar conv-bar">${seg(num(proj.input), 'seg-in')}${seg(num(proj.cache_read), 'seg-cache')}${seg(num(proj.output), 'seg-out')}</div>`;
   }
   const convRows = proj.convs.map((c, i) => convItemHtml(c, i, maxConvTok, data, {
     tree: true,
@@ -532,7 +531,7 @@ function projectItemHtml(proj, maxProjTok, data, { forceOpen = false, openKeys, 
       <div class="conv-top">
         ${CHEV}
         <span class="conv-title-wrap">${FOLDER_ICON}<span class="proj-title ellipsis${proj.outside ? ' dim' : ''}" title="${esc(proj.label)}">${esc(proj.label)}</span></span>
-        <span class="conv-val num" title="${esc(fmtInt(newTok(proj), lang))}">${fmtTok(newTok(proj))}</span>
+        <span class="conv-val num" title="${esc(fmtInt(allTok(proj), lang))}">${fmtTok(allTok(proj))}</span>
       </div>
       <div class="conv-meta"><span class="ellipsis">${esc(leftBits)}</span><span class="num">${esc(rightBits.join(' · '))}</span></div>
       ${bar}
@@ -565,7 +564,7 @@ export function renderSessionsBodyHtml(data, {
   ).slice().sort((a, b) => {
     const ta = withSubtree(a);
     const tb = withSubtree(b);
-    return newTok(tb) - newTok(ta) || tsOf(tb.last_at) - tsOf(ta.last_at) || String(a.id || '').localeCompare(String(b.id || ''));
+    return allTok(tb) - allTok(ta) || tsOf(tb.last_at) - tsOf(ta.last_at) || String(a.id || '').localeCompare(String(b.id || ''));
   });
   if (!filtered.length) {
     return `<p class="empty">${esc(all.length ? t('noMatches') : t('noConversations'))}</p>`;
@@ -576,15 +575,15 @@ export function renderSessionsBodyHtml(data, {
   let subs = 0;
   for (const c of filtered) {
     const v = withSubtree(c);
-    tok += newTok(v);
+    tok += allTok(v);
     calls += num(v.calls);
     subs += num(c.total && c.total.subagents);
   }
-  const legend = `<div class="legend" style="margin-top:12px"><span><i class="seg-in"></i>${esc(t('legInput'))}</span><span><i class="seg-out"></i>${esc(t('legOutput'))}</span></div>`;
+  const legend = `<div class="legend" style="margin-top:12px"><span><i class="seg-in"></i>${esc(t('legInput'))}</span><span><i class="seg-cache"></i>${esc(t('legCache'))}</span><span><i class="seg-out"></i>${esc(t('legOutput'))}</span></div>`;
 
   if (hasProjects && sessionsGroup === 'project') {
     const projects = groupConversationsByProject(filtered, data, t);
-    const maxProjTok = Math.max(1, newTok(projects[0]));
+    const maxProjTok = Math.max(1, allTok(projects[0]));
     const summaryText = subs > 0
       ? t('summaryProjects', fmtInt(projects.length, lang), fmtInt(filtered.length, lang), fmtInt(subs, lang), fmtTok(tok), fmtInt(calls, lang))
       : t('summaryProjectsNoSubs', fmtInt(projects.length, lang), fmtInt(filtered.length, lang), fmtTok(tok), fmtInt(calls, lang));
@@ -600,7 +599,7 @@ export function renderSessionsBodyHtml(data, {
     return summary + legend + `<ul class="conv-list proj-list">${rows}</ul>` + more;
   }
 
-  const maxTok = Math.max(1, newTok(withSubtree(filtered[0])));
+  const maxTok = Math.max(1, allTok(withSubtree(filtered[0])));
   const hideProject = sessionsProject !== 'all';
   const rows = filtered.slice(0, sessionsLimit).map((c, i) => convItemHtml(c, i, maxTok, data, { tree: true, hideProject, openKeys, t, lang })).join('');
   const rest = filtered.length - sessionsLimit;
@@ -612,7 +611,7 @@ export function renderSessionsBodyHtml(data, {
 function summarizeConvs(list, t, lang) {
   let tok = 0;
   let calls = 0;
-  for (const c of list) { tok += newTok(c); calls += num(c.calls); }
+  for (const c of list) { tok += allTok(c); calls += num(c.calls); }
   return `<div class="summary num">${esc(t('summaryLine', fmtInt(list.length, lang), fmtTok(tok), fmtInt(calls, lang)))}</div>`;
 }
 
@@ -621,9 +620,9 @@ function sortListItems(list, sortKey, useTree = true) {
   return list.slice().sort((a, b) => {
     const va = viewOf(a);
     const vb = viewOf(b);
-    if (sortKey === 'tokens') return newTok(vb) - newTok(va) || tsOf(vb.last_at) - tsOf(va.last_at);
+    if (sortKey === 'tokens') return allTok(vb) - allTok(va) || tsOf(vb.last_at) - tsOf(va.last_at);
     if (sortKey === 'calls') return num(vb.calls) - num(va.calls) || tsOf(vb.last_at) - tsOf(va.last_at);
-    return tsOf(vb.last_at) - tsOf(va.last_at) || newTok(vb) - newTok(va);
+    return tsOf(vb.last_at) - tsOf(va.last_at) || allTok(vb) - allTok(va);
   });
 }
 
@@ -705,7 +704,7 @@ export function renderListBodyHtml(data, {
   let subs = 0;
   for (const c of tops) {
     const v = withSubtree(c);
-    tok += newTok(v);
+    tok += allTok(v);
     calls += num(v.calls);
     subs += num(c.total && c.total.subagents);
   }
@@ -989,7 +988,7 @@ export function createHistoryController({
       const subRight = costStr || t('calls', fmtInt(m.calls, lang));
       return `<li title="${esc(tip)}">
         <div class="rh"><span class="ellipsis">${esc(m.name)}</span>
-          <span class="rv num"><b>${fmtTok(newTok(m))}</b></span></div>
+          <span class="rv num"><b>${fmtTok(allTok(m))}</b></span></div>
         <div class="rmeta num"><span${wTag ? ` title="${esc(t('weeklySizeTip'))}"` : ''}>${esc(wTag || t('calls', fmtInt(m.calls, lang)))}</span><span>${wTag ? esc(subRight) : (costStr ? esc(costStr) : '')}</span></div>
         <div class="hbar">${seg(m.input, 'seg-in')}${seg(m.cache_read, 'seg-cache')}${seg(m.output, 'seg-out')}</div>
       </li>`;

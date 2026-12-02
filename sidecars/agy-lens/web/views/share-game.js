@@ -116,12 +116,12 @@ function geminiNewTokens(byModel, period) {
   return tok;
 }
 
-/** Effective number of models (exp of Shannon entropy over input+output tokens). */
+/** Effective number of models (exp of Shannon entropy over total tokens incl. cache). */
 function effectiveModels(byModel, period) {
   const by = new Map();
   for (const m of sliceModelsForPeriod(byModel, period)) {
     const name = String(m.display_name || m.model || '?');
-    by.set(name, (by.get(name) || 0) + safe(m.input) + safe(m.output));
+    by.set(name, (by.get(name) || 0) + safe(m.input) + safe(m.output) + safe(m.cache_read));
   }
   const vals = [...by.values()].filter((v) => v > 0);
   const total = vals.reduce((a, b) => a + b, 0);
@@ -316,14 +316,15 @@ export function usageAchievements(hist = {}, period = 'd30', stats = computeStat
   const all = bucketOf(h.totals, 'all');
   const t = stats.totals;
   const newTok = t.input + t.output;
+  const totalTok = newTok + t.cache_read;
   const daily = periodSlice(cleanDaily(h.daily), period);
   const hourly = Array.isArray(h.hourly_today) ? h.hourly_today : [];
   const todayTok = hourly.reduce((a, x) => a + safe(x && x.tokens), 0);
   const tokIn = (from, to) => hourly.filter((x) => x && x.hour >= from && x.hour < to).reduce((a, x) => a + safe(x.tokens), 0);
   return {
     firstCall: safe(all.calls) > 0 || t.calls > 0,
-    millionaire: newTok >= 1e6,
-    billionaire: newTok >= 1e8,
+    millionaire: totalTok >= 1e6,
+    billionaire: totalTok >= 1e8,
     grinder: longestStreak(daily) >= 7,
     nightOwl: todayTok > 0 && tokIn(0, 5) / todayTok >= 0.2,
     earlyBird: todayTok > 0 && tokIn(5, 9) / todayTok >= 0.3,
@@ -345,10 +346,10 @@ export function usageAchievements(hist = {}, period = 'd30', stats = computeStat
 export function buildQuips(hist = {}, period = 'd30') {
   const stats = computeStats(hist, period);
   const t = stats.totals;
-  const newTok = t.input + t.output;
+  const totalTok = t.input + t.output + t.cache_read;
   const out = [];
   const fmt1 = (v) => (v >= 10 ? String(Math.round(v)) : v.toFixed(1));
-  if (newTok >= 300000) out.push(['quipNovels', fmt1(newTok / 300000)]);
+  if (totalTok >= 300000) out.push(['quipNovels', fmt1(totalTok / 300000)]);
   if (t.output >= 1000) out.push(['quipPages', String(Math.round(t.output / 500))]);
   if (t.output >= 2400) out.push(['quipTyping', fmt1(t.output / 40 / 60)]);
   if (t.input + t.cache_read >= 20000) out.push(['quipReading', fmt1((t.input + t.cache_read) / 330 / 60)]);

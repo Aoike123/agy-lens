@@ -130,7 +130,7 @@ function sampleReportFixture() {
       output: 12500,
       cache_read: 30000,
       thinking: 1000,
-      total_tokens: 57500,
+      total_tokens: 87500,
       cost_usd: 0.55,
       cost_estimated: false,
       pricing_source: 'builtin',

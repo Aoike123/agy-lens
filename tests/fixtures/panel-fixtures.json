@@ -327,7 +327,7 @@
    "cache_read": 1574466,
    "thinking": 3106,
    "calls": 12,
-   "total_tokens": 131719,
+   "total_tokens": 1706185,
    "cache_hit_pct": 92.7,
    "est_cost_usd": 1.2781,
    "cost_partial": false,

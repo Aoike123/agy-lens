@@ -247,11 +247,12 @@ test('lib/context.mjs handles breakdown, rehydration, checkpoints, speed outlier
     assert.equal(r.speed.recent[3].buffered, true);
     assert.equal(r.speed.recent[3].streaming_tps, null);
 
-    // Session totals across all 5 generations.
+    // Session totals across all 5 generations (including cache reads).
     assert.equal(r.session.calls, 5);
     assert.equal(r.session.input, 5000);
     assert.equal(r.session.output, 1510);
-    assert.equal(r.session.total_tokens, 6510);
+    assert.equal(r.session.cache_read, 2500);
+    assert.equal(r.session.total_tokens, 9010);
     assert.equal(r.session.cost_estimated, false);
     assert.equal(r.session.pricing_source, 'builtin');
     assert.equal(r.session.pool, 'claude_gpt');

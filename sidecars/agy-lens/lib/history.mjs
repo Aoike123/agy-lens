@@ -2713,8 +2713,8 @@ export async function scan(roots, {
     c.pool = dominantPool(primaryPool, c.cost_by_pool, c.total && c.total.cost_by_pool, c.d7_by_pool);
 
     cmodels.sort((a, b) => {
-      const ta = a.input + a.output;
-      const tb = b.input + b.output;
+      const ta = a.input + a.output + a.cache_read;
+      const tb = b.input + b.output + b.cache_read;
       if (tb !== ta) return tb - ta;
       return cmpCode(a.model, b.model);
     });

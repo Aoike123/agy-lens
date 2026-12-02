@@ -449,8 +449,8 @@ export function sanitizeModels(rawList, fallbackName, periodKey = null) {
     if (partFlag) g.cost_partial = true;
   }
   return [...map.values()].sort((a, b) => (
-    (b.input + b.output) - (a.input + a.output)
-    || (b.cache_read - a.cache_read)
+    (b.input + b.output + b.cache_read) - (a.input + a.output + a.cache_read)
+    || (b.input + b.output) - (a.input + a.output)
     || (b.calls - a.calls)
   ));
 }
@@ -708,6 +708,7 @@ export function sanitizeShareCardInput(input = {}) {
   const cache = safeNum(bucket.cache_read);
   const thinking = safeNum(bucket.thinking);
   const totalNew = inp + out;
+  const totalTokens = totalNew + cache;
   const calls = safeNum(bucket.calls);
   const convs = safeNum(bucket.conversations);
 
@@ -723,12 +724,15 @@ export function sanitizeShareCardInput(input = {}) {
   const sanitizedModels = sanitizeModels(rawByModel, t('unknown'), periodKey)
     .filter((m) => m.input + m.output + m.cache_read > 0 || m.calls > 0);
   const sumNew = sanitizedModels.reduce((acc, m) => acc + m.input + m.output, 0);
+  const sumTokens = sanitizedModels.reduce((acc, m) => acc + m.input + m.output + m.cache_read, 0);
   const models = sanitizedModels.map((m) => {
     const newTok = m.input + m.output;
+    const totalTok = newTok + m.cache_read;
     return {
       ...m,
       newTok,
-      sharePct: sumNew > 0 ? (newTok / sumNew) * 100 : 0,
+      totalTok,
+      sharePct: sumTokens > 0 ? (totalTok / sumTokens) * 100 : 0,
     };
   });
 
@@ -759,11 +763,11 @@ export function sanitizeShareCardInput(input = {}) {
   const reuseStr = reuseRatio !== null ? `×${reuseRatio.toFixed(1)}` : '—';
 
   let paceStr = '';
-  if (periodKey !== 'today' && activeDailyCount > 0 && totalNew > 0) {
-    const perDay = fmtTok(Math.round(totalNew / activeDailyCount));
+  if (periodKey !== 'today' && activeDailyCount > 0 && totalTokens > 0) {
+    const perDay = fmtTok(Math.round(totalTokens / activeDailyCount));
     paceStr = normLang === 'zh' ? `日均 ${perDay}` : `${perDay}/DAY`;
-  } else if (periodKey === 'today' && calls > 0 && totalNew > 0) {
-    const perCall = fmtTok(Math.round(totalNew / calls));
+  } else if (periodKey === 'today' && calls > 0 && totalTokens > 0) {
+    const perCall = fmtTok(Math.round(totalTokens / calls));
     paceStr = normLang === 'zh' ? `均次 ${perCall}` : `${perCall}/CALL`;
   }
 
@@ -788,6 +792,7 @@ export function sanitizeShareCardInput(input = {}) {
       calls,
       conversations: convs,
       totalNew,
+      totalTokens,
       est_cost_usd: costVal,
       cost_estimated: Boolean(bucket.cost_estimated),
       cost_partial: costPartial,
@@ -797,6 +802,7 @@ export function sanitizeShareCardInput(input = {}) {
     },
     models,
     sumNew,
+    sumTokens,
     dailyAll,
     dailySlice,
     hourlyToday,
@@ -821,8 +827,8 @@ function fitTextSize(str, baseSize, maxPx, minSize = 13, unitScale = 0.58) {
   return Math.max(minSize, +((maxPx / (units * unitScale))).toFixed(1));
 }
 
-function posterHeroMetrics(totalNew, maxBase = 284) {
-  const heroStr = fmtTok(totalNew);
+function posterHeroMetrics(totalTokens, maxBase = 284) {
+  const heroStr = fmtTok(totalTokens);
   const len = heroStr.length;
   const scale = maxBase / 286;
   const raw = len <= 3 ? 302 : (len === 4 ? 286 : (len === 5 ? 226 : (len === 6 ? 178 : 146)));
@@ -1106,7 +1112,7 @@ function renderSteppedCascadeSvg(d, {
     const ry = baseY + i * pitch;
     const mName = truncateByWidth(m.name, maxNameUnits);
     const share = fmtPctNum(m.sharePct);
-    const metricTxt = compactPctOnly ? share : `${fmtTok(m.newTok)} · ${share}`;
+    const metricTxt = compactPctOnly ? share : `${fmtTok(m.totalTok)} · ${share}`;
     const idxStr = String(i + 1).padStart(2, '0');
     const dash = compactPctOnly ? ' ' : ' — ';
     const fullLine = `${idxStr} ${mName}${dash}${metricTxt}`;
@@ -1251,7 +1257,7 @@ export function buildAbyssalCardSvg(input = {}, animPhase = 0) {
   };
 
   const { curve, peakSampleIdx } = extractNormalizedActivityCurve(d, 24);
-  const { heroStr, heroSize } = posterHeroMetrics(totals.totalNew, 286);
+  const { heroStr, heroSize } = posterHeroMetrics(totals.totalTokens, 286);
   const heroY = heroSize >= 256 ? 334 : (heroStr.length >= 6 ? 320 : 328);
 
   // Distant seamount ridge behind 4.8M
@@ -1563,7 +1569,7 @@ export function buildEclipseCardSvg(input = {}, animPhase = 0) {
     emptyCell: '#e4d8bf',
   };
 
-  const { heroStr, heroSize } = posterHeroMetrics(totals.totalNew, 284);
+  const { heroStr, heroSize } = posterHeroMetrics(totals.totalTokens, 284);
   const heroY = heroSize >= 256 ? 344 : 336;
 
   // Eclipse corona & starfield for standalone SVG (!webglCutout)
@@ -1851,7 +1857,7 @@ export function buildBauhausCardSvg(input = {}, animPhase = 0) {
   const yE = acy + ar * Math.sin(aEnd);
   const cArcPath = `M${xS.toFixed(1)} ${yS.toFixed(1)}A${ar} ${ar} 0 1 1 ${xE.toFixed(1)} ${yE.toFixed(1)}`;
 
-  const { heroStr, heroSize } = posterHeroMetrics(totals.totalNew, 244);
+  const { heroStr, heroSize } = posterHeroMetrics(totals.totalTokens, 244);
 
   const costY = isAll ? 496 : 548;
   const costMaxW = 245;
@@ -1978,7 +1984,7 @@ export function buildPhosphorCardSvg(input = {}, animPhase = 0) {
   };
 
   const { curve } = extractNormalizedActivityCurve(d, 24);
-  const { heroStr, heroSize } = posterHeroMetrics(totals.totalNew, 268);
+  const { heroStr, heroSize } = posterHeroMetrics(totals.totalTokens, 268);
   const heroY = heroSize >= 244 ? 476 : 466;
 
   // Build harmonic multi-strand Bezier ribbons from real usage curve

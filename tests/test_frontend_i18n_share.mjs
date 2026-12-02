@@ -800,8 +800,8 @@ test('buildShareCardSvg enforces strict allowlist, path/email scrubbing, and XML
   }
 });
 
-test('buildShareCardSvg adapts activity chart per period (today hourly, 7d labeled, 30d ticks, all heatmap) and ranks models by newTok', () => {
-  // 1. Model ranking uses non-cache input+output even when another model has larger cache_read.
+test('buildShareCardSvg adapts activity chart per period (today hourly, 7d labeled, 30d ticks, all heatmap) and ranks models by allTok', () => {
+  // 1. Model ranking and hero totals include cache_read.
   const sortedSvg = buildShareCardSvg({
     period: 'today',
     totals: { today: { input: 10800, output: 1200, cache_read: 50_000_000, calls: 10, conversations: 2 } },
@@ -818,7 +818,9 @@ test('buildShareCardSvg adapts activity chart per period (today hourly, 7d label
     lang: 'zh',
     theme: 'dark',
   });
-  assert.ok(sortedSvg.indexOf('High New Model') < sortedSvg.indexOf('High Cache Model'), 'models must sort by displayed input+output');
+  assert.ok(sortedSvg.indexOf('High Cache Model') < sortedSvg.indexOf('High New Model'), 'models must sort by displayed input+output+cache_read');
+  assert.ok(sortedSvg.includes('50.0M'), 'hero and model total must include cache_read');
+  assert.ok(sortedSvg.includes('算力年鉴 · 含缓存'), 'zh share card waist must indicate cache-inclusive scope');
   assert.ok(sortedSvg.includes('今日活跃 3 小时'), 'today card with hourlyToday uses activeHours summary');
   assert.ok(sortedSvg.includes('00:00') && sortedSvg.includes('06:00') && sortedSvg.includes('12:00') && sortedSvg.includes('18:00') && sortedSvg.includes('23:00'));
 
@@ -915,6 +917,58 @@ test('renderOverviewHtml merges session model rows before deciding whether to sh
     assert.ok(html.includes(`title="neon, neon-xhigh">Gemini Neon</span><span class="num dim">330 · ${detail}</span>`));
     assert.match(html, /title="other">Other</);
   }
+});
+
+test('Overview, History totals/sessions/list include cache_read in displayed totals, bars, and rankings', async () => {
+  const { renderTotalsHeroHtml, renderSessionsBodyHtml, renderListBodyHtml } = await import('../sidecars/agy-lens/web/views/history.js');
+  const tZh = createTranslator('zh');
+  const tEn = createTranslator('en');
+
+  // Overview session total includes cache_read even when total_tokens is stale, and labels cache-inclusive scope.
+  const ovZh = renderOverviewHtml({
+    session: {
+      calls: 4,
+      input: 100_000,
+      output: 20_000,
+      cache_read: 900_000,
+      total_tokens: 120_000,
+      by_model: [
+        { model: 'm1', display_name: 'Model A', input: 80_000, output: 15_000, cache_read: 800_000, calls: 3 },
+        { model: 'm2', display_name: 'Model B', input: 20_000, output: 5_000, cache_read: 100_000, calls: 1 },
+      ],
+    },
+    categories: [],
+  }, { t: tZh, lang: 'zh', openKeys: new Set() });
+  assert.ok(ovZh.includes('1.0M<span class="unit">tokens</span>'));
+  assert.ok(ovZh.includes('含缓存读取'));
+  assert.ok(!ovZh.includes('不含缓存'));
+  assert.ok(ovZh.includes('895.0k · 3 次调用'));
+
+  // History Totals hero mirrors screenshot scenario: 143.5M in + 12.4M out + 1.9B cache = 2.1B.
+  const totalsZh = renderTotalsHeroHtml({
+    totals: { today: { input: 143_500_000, output: 12_400_000, cache_read: 1_900_000_000, calls: 9976, conversations: 66, est_cost_usd: 577.95 } },
+    by_model: [],
+  }, { period: 'today', t: tZh, lang: 'zh' });
+  assert.ok(totalsZh.includes('2.1B<span class="unit">tokens</span>'));
+  assert.ok(totalsZh.includes('含缓存读取 · 66 个对话'));
+
+  // History Sessions & List include cache_read in summaries, bars (seg-cache), and token sorting.
+  const hist = {
+    sources: { desktop: 2, cli: 0 },
+    by_conversation: [
+      { id: 'c-cache', title: 'Heavy Cache Chat', input: 10_000, output: 2_000, cache_read: 500_000, calls: 5, last_at: '2026-12-01T10:00:00Z' },
+      { id: 'c-new', title: 'Low Cache Chat', input: 80_000, output: 10_000, cache_read: 0, calls: 5, last_at: '2026-12-01T11:00:00Z' },
+    ],
+  };
+  const sessZh = renderSessionsBodyHtml(hist, { sessionsGroup: 'flat', t: tZh, lang: 'zh' });
+  assert.ok(sessZh.includes('602.0k tokens（含缓存）'));
+  assert.ok(sessZh.includes('class="seg-cache"'));
+  assert.ok(sessZh.indexOf('Heavy Cache Chat') < sessZh.indexOf('Low Cache Chat'));
+  assert.ok(sessZh.includes('512.0k'));
+
+  const listEn = renderListBodyHtml(hist, { listSort: 'tokens', t: tEn, lang: 'en' });
+  assert.ok(listEn.includes('602.0k tok incl. cache'));
+  assert.ok(listEn.indexOf('Heavy Cache Chat') < listEn.indexOf('Low Cache Chat'));
 });
 
 test('renderOverviewHtml assigns distinct spd data-key values for main vs subagent on the same model', () => {
@@ -1103,7 +1157,7 @@ function createMockResponseHandler(bundledAppJs) {
       input: 18000,
       output: 4200,
       cache_read: 30000,
-      total_tokens: 22200,
+      total_tokens: 52200,
       cache_hit_pct: 62,
       est_cost_usd: 0.08,
       cost_estimated: false,
@@ -1757,7 +1811,7 @@ test('Headless Chrome CDP: classic /app.js bundle, auto-detected locales, opaque
       })()`);
       assert.ok(modalCheck.exists && !modalCheck.hidden, 'Share modal did not open');
       assert.ok(modalCheck.svgHtml.includes('<svg'), 'Share modal missing SVG');
-      assert.ok(modalCheck.svgHtml.includes('415.0k') || modalCheck.svgHtml.includes('415k'), 'Share modal missing formatted token total');
+      assert.ok(modalCheck.svgHtml.includes('1.1M'), 'Share modal missing cache-inclusive formatted token total');
       assert.ok(!modalCheck.modalHtml.includes('CANARY_SECRET_TITLE'), 'Share modal leaked canary title');
       assert.ok(!modalCheck.modalHtml.includes('CANARY_FIRST_INPUT'), 'Share modal leaked canary first_input');
       assert.ok(!modalCheck.modalHtml.includes('C:\\Users\\canary'), 'Share modal leaked canary Windows path');

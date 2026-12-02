@@ -1,6 +1,7 @@
 // Overview tab renderer and controller for Agy Lens.
 
 import {
+  allTok,
   CHEV,
   convWeeklyLabel,
   esc,
@@ -19,7 +20,6 @@ import {
   isNum,
   knownQuotaPools,
   mergeModels,
-  newTok,
   num,
   poolNameDict,
   poolRowLabel,
@@ -225,7 +225,7 @@ function sessionWithSubagents(s, hd, conversationId) {
     cache_read: tot.cache_read,
     thinking: tot.thinking,
     calls: tot.calls,
-    total_tokens: num(tot.input) + num(tot.output),
+    total_tokens: allTok(tot),
     cache_hit_pct: prompt > 0 ? Math.round(num(tot.cache_read) / prompt * 1000) / 10 : null,
     est_cost_usd: tot.est_cost_usd,
     cost_estimated: tot.cost_estimated,
@@ -244,7 +244,8 @@ function sessionHtml(r, { historyData, conversationId = '', t, lang }) {
   const hd = historyData && !historyData.error ? historyData : null;
   const s = r.session && typeof r.session === 'object' ? sessionWithSubagents(r.session, hd, conversationId) : r.session;
   if (!s || typeof s !== 'object' || !num(s.calls)) return '';
-  const total = isNum(s.total_tokens) ? s.total_tokens : num(s.input) + num(s.output);
+  const hasParts = isNum(s.input) || isNum(s.output) || isNum(s.cache_read);
+  const total = hasParts ? allTok(s) : (isNum(s.total_tokens) ? s.total_tokens : 0);
   const meta = [];
   if (isNum(s.cache_hit_pct)) meta.push(t('hitLine', s.cache_hit_pct.toFixed(0)));
   if (s.first_at && s.last_at) meta.push(t('span', fmtTime(s.first_at, true, lang), fmtTime(s.last_at, true, lang)));
@@ -279,7 +280,7 @@ function sessionHtml(r, { historyData, conversationId = '', t, lang }) {
     ? `<ul class="mini" style="margin-top:12px">${mergedModels.map((m) => {
       const mc = fmtCost(m.est_cost_usd, { estimated: m.cost_estimated, partial: m.cost_partial && isNum(m.est_cost_usd) });
       return `<li><span class="ellipsis" title="${esc(m.ids.join(', ') || m.name)}">${esc(m.name)}</span>`
-        + `<span class="num dim">${fmtTok(newTok(m))}${mc ? ` · ${esc(mc)}` : ` · ${esc(t('calls', fmtInt(m.calls, lang)))}`}</span></li>`;
+        + `<span class="num dim">${fmtTok(allTok(m))}${mc ? ` · ${esc(mc)}` : ` · ${esc(t('calls', fmtInt(m.calls, lang)))}`}</span></li>`;
     }).join('')}</ul>`
     : '';
   const rightBits = [];
@@ -288,7 +289,7 @@ function sessionHtml(r, { historyData, conversationId = '', t, lang }) {
   return `<section><h2>${esc(t('sessionTitle'))} <span class="hint">${esc(t('speedCalls', fmtInt(s.calls, lang)))}</span></h2>
     <div class="session-head">
       <div><div class="fig num" title="${esc(fmtInt(total, lang))}">${fmtTok(total)}<span class="unit">${esc(t('tokens'))}</span></div>
-        <div class="lbl">${esc(t('exclCache'))}</div></div>
+        <div class="lbl">${esc(t('inclCache'))}</div></div>
       ${rightBits.length ? `<div class="session-right">${rightBits.join('')}</div>` : ''}
     </div>
     <div class="stats">
@@ -310,9 +311,9 @@ function subagentsHtml(s, t, lang) {
   const ownCost = fmtCost(own.est_cost_usd, { estimated: !!own.cost_estimated });
   const subCostVal = isNum(s.est_cost_usd) ? Math.max(0, s.est_cost_usd - num(own.est_cost_usd)) : null;
   const subCost = fmtCost(subCostVal, { estimated: !!s.cost_estimated });
-  const subTok = Math.max(0, newTok(s) - newTok(own));
+  const subTok = Math.max(0, allTok(s) - allTok(own));
   return `<div class="session-pools"><div class="lbl">${esc(t('usageLevels'))}</div><ul class="mini">
-    <li><span class="dim">${esc(t('selfUsage'))}</span><span class="num dim">${fmtTok(newTok(own))}${ownCost ? ` · ${esc(ownCost)}` : ''}</span></li>
+    <li><span class="dim">${esc(t('selfUsage'))}</span><span class="num dim">${fmtTok(allTok(own))}${ownCost ? ` · ${esc(ownCost)}` : ''}</span></li>
     <li><span class="dim">${esc(t('subagentsUsage', fmtInt(n, lang)))}</span><span class="num dim">${fmtTok(subTok)}${subCost ? ` · ${esc(subCost)}` : ''}</span></li>
   </ul></div>`;
 }

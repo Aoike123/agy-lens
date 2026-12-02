@@ -1193,7 +1193,7 @@ async function collectSessionCalls(dbPaths, { pricingFile = null, modelCatalogPa
     cache_read: cacheSum,
     thinking: thinkingSum,
     calls: totalCalls,
-    total_tokens: inputSum + outputSum,
+    total_tokens: inputSum + outputSum + cacheSum,
     cache_hit_pct: prompt > 0 ? roundN((cacheSum / prompt) * 100, 1) : null,
     est_cost_usd: costSum !== null ? roundN(costSum, 4) : null,
     cost_partial: partial,
