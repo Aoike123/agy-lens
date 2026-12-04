@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.9.1] - 2026-12-04
+
+### Fixed
+
+- **Segment billing-lag attribution, rebound cost conservation, and vault directory guard** (`sidecars/agy-lens/lib/{history,calibration,vault}.mjs`): added a 90s settlement-lag boundary risk model (`boundaryLagRiskCost`, `mergeRawSegInto`) that reconciles adjacent local quota windows sharing delayed post-call deductions even when the trailing window also has small local calls (preventing false high-slow / low-surge dipoles), defers display splits across ambiguous lag boundaries, marks unsettled live-tail segments as `low_confidence`, keeps cycle `observed_cost_usd` strictly equal to the sum of segments (routing post-plateau and rebound-plateau calls cleanly to `tail` and halting at the first matching cycle), avoids misclassifying unpriced local calls as external drops in `filterExternalSegments`, and stops `readJsonDurable` from quarantining directories on `EISDIR`.
+
+### Changed
+
+- **Unified crisp SVG close/clear icon buttons** (`sidecars/agy-lens/web/{format,app,i18n}.js`, `sidecars/agy-lens/web/styles.css`, `sidecars/agy-lens/web/views/{quota,history}.js`): replaced the inline `[← 返回]` drill-down button with a right-aligned icon close button and exported shared `CLOSE_ICON` to upgrade `.update-dismiss` and `.search-clear` from `&times;` text entities to consistent, flex-centered SVG icon buttons.
+
 ## [2.9.0] - 2026-12-04
 
 ### Added

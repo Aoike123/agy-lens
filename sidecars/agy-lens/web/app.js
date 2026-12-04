@@ -7,6 +7,7 @@ import {
   normalizeLang,
 } from './i18n.js';
 import {
+  CLOSE_ICON,
   CYCLE_PERIODS,
   CYCLE_SCALES,
   esc,
@@ -204,7 +205,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const linkHtml = safeUrl
         ? `<a class="update-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('viewRelease'))}</a>`
         : '';
-      const dismissBtn = `<button type="button" class="update-dismiss" data-dismiss-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button>`;
+      const dismissBtn = `<button type="button" class="update-dismiss" data-dismiss-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">${CLOSE_ICON}</button>`;
       const isProgress = updateState === 'installing' || updateState === 'reloading';
       el.classList.toggle('is-err', updateState === 'error');
       el.classList.toggle('is-progress', isProgress);

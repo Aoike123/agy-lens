@@ -42,6 +42,7 @@ export function readJsonDurable(filePath, validate = null) {
   try {
     return { data: readJson(target, validate), source: 'primary', recovered: false };
   } catch (err) {
+    if (err?.code === 'EISDIR') return { data: null, source: 'empty', recovered: false };
     if (err?.code !== 'ENOENT' || existsSync(target)) quarantineCorruptFile(target);
   }
   for (let i = 1; i <= 3; i += 1) {

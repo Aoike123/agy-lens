@@ -4,6 +4,7 @@ import { createTranslator, localeFor } from '../i18n.js';
 import {
   allTok,
   CHEV,
+  CLOSE_ICON,
   CONV_VISIBLE,
   convWeeklyLabel,
   dayKey,
@@ -1112,7 +1113,7 @@ export function createHistoryController({
     }
     const search = `<div class="search-box">
       <input id="history-search" class="search-input" type="search" value="${esc(searchQuery)}" placeholder="${esc(t('searchPlaceholder'))}" aria-label="${esc(t('searchPlaceholder'))}" autocomplete="off">
-      <button id="history-search-clear" class="search-clear" type="button" title="${esc(t('clearSearch'))}" aria-label="${esc(t('clearSearch'))}"${searchQuery ? '' : ' hidden'}>&times;</button>
+      <button id="history-search-clear" class="search-clear" type="button" title="${esc(t('clearSearch'))}" aria-label="${esc(t('clearSearch'))}"${searchQuery ? '' : ' hidden'}>${CLOSE_ICON}</button>
     </div>`;
     const sortBtns = LIST_SORTS.map((k) => `<button class="fchip" type="button" data-hsort="${k}" aria-pressed="${k === listSort}">${esc(t('sorts')[k])}</button>`).join('');
     const srcBtns = cli

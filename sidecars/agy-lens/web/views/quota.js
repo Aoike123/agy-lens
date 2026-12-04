@@ -2,6 +2,7 @@
 
 import {
   CHEV,
+  CLOSE_ICON,
   CYCLE_PERIODS,
   CYCLE_SCALES,
   DRILL_SCALES,
@@ -522,7 +523,6 @@ export function renderDrillHeaderHtml(cy, poolRefVal, t, drillScale = 'segment',
       : t(drillScale === 'day' ? 'cycleDrillDayScaleTitle' : 'cycleDrillTitle', dateLabel));
   const toggle = cy?.daily_segments?.length >= 2 ? drillScaleToggleHtml(drillScale, t) : '';
   const navHtml = '<span class="wcy-drill-nav">'
-    + `<button type="button" class="cy-back-btn" data-cy-back>&larr; ${esc(t('cycleDrillBack'))}</button>`
     + `<span class="cy-drill-title">${esc(title)}</span>${toggle}`
     + '</span>';
   const avgVal = (cy && isNum(cy.weekly_value_usd) && cy.weekly_value_usd > 0)
@@ -538,7 +538,8 @@ export function renderDrillHeaderHtml(cy, poolRefVal, t, drillScale = 'segment',
   const statsHtml = statBits.length
     ? `<span class="wcy-drill-stats">${statBits.join('<span class="wcy-sep" aria-hidden="true">·</span>')}</span>`
     : '';
-  return `<div class="wcy-head-drill num">${navHtml}${statsHtml}</div>`;
+  const closeBtnHtml = `<button type="button" class="cy-back-btn" data-cy-back aria-label="${esc(t('cycleDrillClose'))}" title="${esc(t('cycleDrillCloseTip'))}">${CLOSE_ICON}</button>`;
+  return `<div class="wcy-head-drill num">${navHtml}<span class="wcy-drill-right">${statsHtml}${closeBtnHtml}</span></div>`;
 }
 
 function drillBars(cy, drillScale) {

@@ -4,6 +4,7 @@
 import { createTranslator } from './i18n.js';
 
 export const CHEV = '<svg class="chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>';
+export const CLOSE_ICON = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
 export const CAL_POOLS = ['gemini', 'claude_gpt'];
 const POOL_ORDER = ['gemini', 'claude_gpt', 'claude_opus', 'claude_sonnet'];
 

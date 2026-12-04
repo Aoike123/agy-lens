@@ -154,9 +154,14 @@ button:disabled { opacity: .6; cursor: default; transform: none; }
 }
 .update-link:hover { color: var(--fg); background: var(--raise); }
 .update-dismiss {
-  border: 0; border-radius: 6px; width: 24px; height: 24px; padding: 0;
-  font-size: 14px; line-height: 24px; text-align: center;
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  border: 1px solid transparent; border-radius: 6px; width: 24px; height: 24px; padding: 0;
+  color: var(--dim); background: transparent;
+  transition: color .15s var(--ease), background-color .15s var(--ease), border-color .15s var(--ease);
 }
+.update-dismiss:hover { color: var(--fg); background: var(--raise); border-color: var(--line); }
+.update-dismiss:focus:not(:focus-visible) { outline: none; }
+.update-dismiss svg { display: block; flex: none; }
 
 section { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 20px; }
 h2 {
@@ -498,13 +503,18 @@ summary.spd-row:hover .chev { color: var(--fg); }
 .wcy-pool.is-drill .wcy-head-over { display: none; }
 .wcy-pool.is-drill .wcy-head-drill { display: flex; }
 .wcy-drill-nav { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
-.wcy-drill-stats { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; }
+.wcy-drill-right { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
+.wcy-drill-stats { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .cy-back-btn {
-  display: inline-flex; align-items: center; gap: 2px;
-  border: 0; border-radius: 5px; padding: 2px 6px;
-  font-size: 11px; line-height: 16px; color: var(--dim); background: var(--raise);
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 22px; height: 22px; padding: 0;
+  border: 1px solid transparent; border-radius: 6px;
+  color: var(--dim); background: transparent;
+  transition: color .15s var(--ease), background-color .15s var(--ease), border-color .15s var(--ease);
 }
-.cy-back-btn:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 12%, transparent); }
+.cy-back-btn:hover { color: var(--fg); background: var(--raise); border-color: var(--line); }
+.cy-back-btn:focus:not(:focus-visible) { outline: none; }
+.cy-back-btn svg { display: block; flex: none; }
 .cy-drill-title { color: var(--fg); font-weight: 500; }
 .drill-seg {
   display: inline-grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px;
@@ -780,8 +790,14 @@ summary.spd-row:hover .chev { color: var(--fg); }
 .search-input:focus { outline: none; border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); }
 .search-clear {
   position: absolute; right: 4px; top: 4px; width: 24px; height: 24px; padding: 0;
-  border: 0; border-radius: 4px; font-size: 14px; line-height: 24px; text-align: center;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: 5px;
+  color: var(--dim); background: transparent;
+  transition: color .15s var(--ease), background-color .15s var(--ease);
 }
+.search-clear:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 10%, transparent); }
+.search-clear:focus:not(:focus-visible) { outline: none; }
+.search-clear svg { display: block; flex: none; }
 .summary { font-size: 12px; line-height: 16px; color: var(--dim); margin-top: 14px; }
 
 /* ranked lists with thin bars */

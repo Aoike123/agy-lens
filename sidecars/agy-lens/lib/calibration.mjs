@@ -126,8 +126,8 @@ function modelCostParts(raw) {
 }
 
 /**
- * Separates off-machine/external quota drops (delta >= 0.5% with zero local calls or
- * zero local spend) from clean local delta segments usable for valuation & fitting.
+ * Separates quota drops with no local calls from fully priced local segments
+ * usable for valuation and fitting.
  */
 export function filterExternalSegments(segments) {
   const clean = [];
@@ -139,7 +139,7 @@ export function filterExternalSegments(segments) {
     const calls = Number(seg.calls) || 0;
     const costUsd = Number(seg.costUsd) || 0;
     if (!Number.isFinite(delta) || delta <= 0) continue;
-    if (delta >= MIN_EXTERNAL_DELTA && (calls <= 0 || costUsd <= 0)) {
+    if (delta >= MIN_EXTERNAL_DELTA && calls <= 0) {
       external.push(seg);
       externalDelta += delta;
       continue;

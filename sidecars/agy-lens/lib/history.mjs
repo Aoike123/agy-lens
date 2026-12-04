@@ -722,6 +722,10 @@ function applyCycleSnapshots(snapshots, pk, cycles, nowMs, pricingSource, save =
   return dirty;
 }
 const GAP_MIN_DURATION_MS = 2 * 3600_000;
+const SETTLE_LAG_SEC = 90;
+const BOUNDARY_LAG_CUR_SHARE = 0.20;
+const BOUNDARY_LAG_NEXT_SHARE = 0.25;
+const RAW_LAG_MERGE_MAX_DELTA = 0.20;
 const DISP_MIN_DELTA = 0.04;
 const DISP_MAX_TARGET_DELTA = 0.07;
 const DISP_LOW_CONF_DELTA = 0.03;
@@ -822,8 +826,13 @@ function buildSettledDisplayRawSegments(src) {
   for (let i = 0; i < n; i += 1) {
     if (i > 0 && i < n - 1 && src[i].used > sufMin[i + 1] + 1e-6) continue;
     const prev = settled.at(-1);
+    if (prev && src[i].ms === prev.ms) {
+      Object.assign(prev, src[i]);
+      continue;
+    }
     if (prev && src[i].used <= prev.used + 1e-6) {
-      if (Math.abs(src[i].used - prev.used) <= 1e-6) prev.endMs = src[i].ms;
+      // A conflicting reading at this same instant cannot extend the preceding plateau.
+      if (Math.abs(src[i].used - prev.used) <= 1e-6 && src[i + 1]?.ms !== src[i].ms) prev.endMs = src[i].ms;
       continue;
     }
     const isValley = i === 0 || (i > 0 && src[i - 1].used > src[i].used + 1e-4);
@@ -835,7 +844,7 @@ function buildSettledDisplayRawSegments(src) {
   for (let i = 1; i < settled.length; i += 1) {
     const a = settled[i - 1];
     const b = settled[i];
-    if (b.ms < a.ms || b.used <= a.used) continue;
+    if (b.ms <= a.ms || b.used <= a.used) continue;
     const delta = roundN(b.used - a.used, 8);
     if (delta <= 0) continue;
     let rawObsCount = 0;
@@ -861,6 +870,7 @@ function buildSettledDisplayRawSegments(src) {
       calls: 0,
       costUsd: 0,
       costPartial: false,
+      costEstimated: false,
       modelUsd: new Map(),
       minConvs: new Map(),
       winCost: emptyWinCost(),
@@ -871,6 +881,56 @@ function buildSettledDisplayRawSegments(src) {
   return rawSegs;
 }
 
+function boundaryLagRiskCost(leftSeg, rightSeg = null, lagSec = SETTLE_LAG_SEC) {
+  let cost = 0;
+  for (const r of leftSeg.records) {
+    if (r.cost > 0 && leftSeg.endSec - r.qts <= lagSec) cost += r.cost;
+  }
+  for (const r of rightSeg?.records || []) {
+    if (r.cost > 0 && Number.isFinite(r.startSec) && r.startSec < leftSeg.endSec) cost += r.cost;
+  }
+  return cost;
+}
+
+function mergeModelCosts(dst, src) {
+  for (const [model, cost] of src) {
+    const current = dst.get(model);
+    if (!current) dst.set(model, { ...cost });
+    else {
+      current.in += cost.in;
+      current.out += cost.out;
+      current.cache += cost.cache;
+      current.total += cost.total;
+    }
+  }
+}
+
+function mergeRawSegInto(dst, src) {
+  if (src.endSec >= dst.endSec) dst.endIsValley = src.endIsValley;
+  dst.startSec = Math.min(dst.startSec, src.startSec);
+  dst.endSec = Math.max(dst.endSec, src.endSec);
+  dst.durationMs = (dst.endSec - dst.startSec) * 1000;
+  dst.delta = roundN(dst.delta + src.delta, 8);
+  dst.calls += src.calls;
+  dst.costUsd += src.costUsd;
+  dst.costPartial ||= src.costPartial;
+  dst.costEstimated ||= src.costEstimated;
+  dst.isGap ||= src.isGap;
+  dst.fine ||= src.fine;
+  if (Number.isFinite(src.lastLegacySec)) dst.lastLegacySec = Math.max(dst.lastLegacySec ?? -Infinity, src.lastLegacySec);
+  for (const record of src.records) dst.records.push(record);
+  if (dst.costByModel) mergeModelCosts(dst.costByModel, src.costByModel);
+  for (const [model, cost] of src.modelUsd) dst.modelUsd.set(model, (dst.modelUsd.get(model) || 0) + cost);
+  for (const [minute, ids] of src.minConvs) {
+    const members = dst.minConvs.get(minute);
+    if (!members) dst.minConvs.set(minute, new Set(ids));
+    else for (const id of ids) members.add(id);
+  }
+  for (const wk of WIN_KEYS) dst.winCost[wk] += src.winCost[wk];
+  mergeConvModelParts(dst.convModelParts, src.convModelParts);
+  mergeModelWinParts(dst.modelWinParts, src.modelWinParts);
+}
+
 // Assign settlement lag before calibration so the fit, cycle denominator and
 // display all see the same local/external boundaries.
 function settleSegmentCalls(cy) {
@@ -878,34 +938,45 @@ function settleSegmentCalls(cy) {
   for (const seg of raw) {
     seg.startSec = seg.records.reduce((start, r) => Math.min(start, r.qts), seg.activeStartSec);
     seg.durationMs = (seg.endSec - seg.startSec) * 1000;
-    seg.isExternal = !seg.calls && seg.delta >= 0.005;
   }
-  const spill = new Map();
+  // Empty drops can settle a previous call or overlap the start of a later call.
+  const withSpill = [];
   for (const [i, seg] of raw.entries()) {
-    if (!seg.isExternal) continue;
-    const prev = raw[i - 1];
-    const next = raw[i + 1];
-    let local;
-    const preceding = spill.get(prev) || prev;
-    if (preceding?.lastLegacySec <= seg.startSec && seg.endSec - preceding.lastLegacySec <= 15 * 60) {
-      local = preceding;
-    } else if (seg.durationMs <= 20 * 60_000) {
-      if (prev?.calls && seg.startSec - prev.endSec <= 20 * 60) local = prev;
-      else if (next?.calls && next.startSec - seg.endSec <= 20 * 60) local = next;
+    if (!seg.calls && seg.delta > 0) {
+      const prev = withSpill.at(-1);
+      const next = raw[i + 1];
+      const short = seg.durationMs <= 20 * 60_000;
+      const legacy = prev?.lastLegacySec <= seg.startSec && seg.endSec - prev.lastLegacySec <= 15 * 60;
+      if (prev?.calls && (legacy || (short && prev.records.some((r) => seg.startSec - r.qts <= 20 * 60)))) {
+        mergeRawSegInto(prev, seg);
+        continue;
+      }
+      if (short && next?.calls && next.records.some((r) => r.startSec <= seg.endSec + 60)) {
+        mergeRawSegInto(next, seg);
+        continue;
+      }
     }
-    if (local) spill.set(seg, local);
+    withSpill.push(seg);
   }
-  for (const [seg, local] of spill) {
-    local.startSec = Math.min(local.startSec, seg.startSec);
-    local.endSec = Math.max(local.endSec, seg.endSec);
-    local.durationMs = (local.endSec - local.startSec) * 1000;
-    local.delta = roundN(local.delta + seg.delta, 8);
-    if (local.endSec === seg.endSec) local.endIsValley = seg.endIsValley;
+  // Both windows can have local calls while sharing a settlement boundary.
+  const reconciled = [];
+  for (const next of withSpill) {
+    const cur = reconciled.at(-1);
+    if (cur?.calls && next.calls && !cur.isGap && !next.isGap
+      && next.endSec - cur.endSec <= 20 * 60 && roundN(cur.delta + next.delta, 8) <= RAW_LAG_MERGE_MAX_DELTA) {
+      const lagRisk = boundaryLagRiskCost(cur, next);
+      if (lagRisk > 0 && lagRisk >= BOUNDARY_LAG_NEXT_SHARE * (lagRisk + next.costUsd)) {
+        mergeRawSegInto(cur, next);
+        continue;
+      }
+    }
+    reconciled.push(next);
   }
-  cy._segments = cy._dispRawSegs = raw.filter((s) => !spill.has(s));
+  for (const seg of reconciled) seg.isExternal = !seg.calls && seg.delta >= 0.005;
+  cy._segments = cy._dispRawSegs = reconciled;
 }
 
-function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
+function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal, isCurrent = false) {
   const newAcc = (raw) => {
     const modelUsd = new Map();
     if (raw.modelUsd) {
@@ -927,6 +998,7 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
       calls: raw.calls || 0,
       costUsd: raw.costUsd || 0,
       costPartial: Boolean(raw.costPartial),
+      costEstimated: Boolean(raw.costEstimated),
       isExternal: Boolean(raw.isExternal),
       isGap: Boolean(raw.isGap),
       oneSample: Boolean(raw.oneSample),
@@ -937,35 +1009,6 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
       convModelParts,
       modelWinParts,
     };
-  };
-
-  const mergeInto = (acc, raw) => {
-    acc.endSec = Math.max(acc.endSec, raw.endSec);
-    acc.durationMs = Math.max(0, (acc.endSec - acc.startSec) * 1000);
-    acc.delta = roundN(acc.delta + raw.delta, 8);
-    acc.calls += raw.calls || 0;
-    acc.costUsd += raw.costUsd || 0;
-    if (raw.costPartial) acc.costPartial = true;
-    if (raw.isGap) acc.isGap = true;
-    for (const record of raw.records || []) acc.records.push(record);
-    if (raw.modelUsd) {
-      for (const [m, v] of raw.modelUsd) acc.modelUsd.set(m, (acc.modelUsd.get(m) || 0) + v);
-    }
-    if (raw.minConvs) {
-      for (const [mk, s] of raw.minConvs) {
-        let tgt = acc.minConvs.get(mk);
-        if (!tgt) {
-          tgt = new Set();
-          acc.minConvs.set(mk, tgt);
-        }
-        for (const cid of s) tgt.add(cid);
-      }
-    }
-    if (raw.winCost) {
-      for (const wk of WIN_KEYS) acc.winCost[wk] += raw.winCost[wk] || 0;
-    }
-    if (raw.convModelParts) mergeConvModelParts(acc.convModelParts, raw.convModelParts);
-    if (raw.modelWinParts) mergeModelWinParts(acc.modelWinParts, raw.modelWinParts);
   };
 
   const merged = [];
@@ -999,7 +1042,7 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
     const flush = () => {
       if (!cur) return;
       const prev = merged.at(-1);
-      if (prev && !prev.isExternal && cur.delta < DISP_LOW_CONF_DELTA) mergeInto(prev, cur);
+      if (prev && !prev.isExternal && cur.delta < DISP_LOW_CONF_DELTA) mergeRawSegInto(prev, cur);
       else merged.push(cur);
       cur = null;
     };
@@ -1008,12 +1051,12 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
       const raw = rawList[idx];
       if (isSpecialRaw(raw)) {
         flush();
-        if (raw.isExternal && merged.at(-1)?.isExternal) mergeInto(merged.at(-1), raw);
+        if (raw.isExternal && merged.at(-1)?.isExternal) mergeRawSegInto(merged.at(-1), raw);
         else merged.push(newAcc(raw));
         continue;
       }
       if (!cur) cur = newAcc(raw);
-      else mergeInto(cur, raw);
+      else mergeRawSegInto(cur, raw);
 
       const startsAtReset = cy._startSec !== null && Math.abs(cur.startSec - cy._startSec) <= 60;
       const initResJump = startsAtReset && (cur.durationMs < 15 * 60_000 || cur.costUsd < 10);
@@ -1031,7 +1074,16 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
             }
           }
         }
-        if (!waitForValley) {
+        let lagAmbiguous = false;
+        const nextRaw = rawList[idx + 1];
+        if (nextRaw && !isSpecialRaw(nextRaw) && nextRaw.endSec - cur.endSec <= 20 * 60
+          && cur.delta < Math.max(minDelta * 3, 0.20)) {
+          const lagRisk = boundaryLagRiskCost(cur, nextRaw);
+          const curShare = cur.costUsd > 0 ? lagRisk / cur.costUsd : 0;
+          const nextShare = lagRisk + nextRaw.costUsd > 0 ? lagRisk / (lagRisk + nextRaw.costUsd) : 0;
+          lagAmbiguous = lagRisk > 0 && (curShare >= BOUNDARY_LAG_CUR_SHARE || nextShare >= BOUNDARY_LAG_NEXT_SHARE);
+        }
+        if (!waitForValley && !lagAmbiguous) {
           merged.push(cur);
           cur = null;
         }
@@ -1041,7 +1093,7 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
   }
 
   const mergedMeta = [];
-  const segments = merged.map((seg) => {
+  const segments = merged.map((seg, segIdx) => {
     let calibratedCost = seg.costUsd;
     if (cal.calibrated) {
       calibratedCost = 0;
@@ -1060,6 +1112,10 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
       one_sample: seg.oneSample,
     };
     calendarValue(bar, null);
+    if (isCurrent && segIdx === merged.length - 1 && !seg.isExternal && seg.costUsd > 0
+      && boundaryLagRiskCost(seg) / seg.costUsd >= BOUNDARY_LAG_CUR_SHARE) {
+      bar.low_confidence = true;
+    }
     calendarMetrics(bar, Object.fromEntries(seg.modelUsd), histogramOf(seg.minConvs));
     mergedMeta.push({
       records: seg.records,
@@ -2150,22 +2206,20 @@ export async function scan(roots, {
             }
             let creditedInCycle = false;
             const afterEvalStart = cy._evalStartInclusive ? qts >= cy._evalStartSec : qts > cy._evalStartSec;
-            if (cy.eval_used_fraction > 0 && afterEvalStart && qts <= cy._evalObsSec) {
+            if (!cy._dispRawSegs.length && cy.eval_used_fraction > 0 && afterEvalStart && qts <= cy._evalObsSec) {
               cy.observed_calls += n;
-              if (!cy._dispRawSegs.length) {
-                creditedInCycle = true;
-                cy._evalRecords.push({ qts, model, parts, cost, n });
-                const mk = Math.floor(qts / 60);
-                let cset = cy._evalConvs.get(mk);
-                if (!cset) {
-                  cset = new Set();
-                  cy._evalConvs.set(mk, cset);
-                }
-                cset.add(conv.id);
-                if (parts !== null && cost > 0) {
-                  addConvModelTuple(cy._obsConvModelParts, conv.id, model, parts, cost);
-                  addModelWinTuple(cy._obsModelWinParts, model, matchedWins, parts, cost);
-                }
+              creditedInCycle = true;
+              cy._evalRecords.push({ qts, startSec: ts, model, parts, cost, n });
+              const mk = Math.floor(qts / 60);
+              let cset = cy._evalConvs.get(mk);
+              if (!cset) {
+                cset = new Set();
+                cy._evalConvs.set(mk, cset);
+              }
+              cset.add(conv.id);
+              if (parts !== null && cost > 0) {
+                addConvModelTuple(cy._obsConvModelParts, conv.id, model, parts, cost);
+                addModelWinTuple(cy._obsModelWinParts, model, matchedWins, parts, cost);
               }
               if (parts !== null) {
                 cy.observed_cost_usd += cost;
@@ -2192,7 +2246,8 @@ export async function scan(roots, {
                 if (afterSegStart && beforeSegEnd) {
                   creditedInCycle = true;
                   seg.calls += n;
-                  seg.records.push({ qts, model, parts, cost, n });
+                  seg.records.push({ qts, startSec: ts, model, parts, cost, n });
+                  if (isEst) seg.costEstimated = true;
                   if (row.length >= 8 && entry.bucket_sec !== ARCHIVE_BUCKET_SEC) seg.lastLegacySec = Math.max(seg.lastLegacySec || 0, qts);
                   if (parts !== null) {
                     seg.costUsd += cost;
@@ -2226,7 +2281,7 @@ export async function scan(roots, {
               const lastCoveredSec = cy._dispRawSegs.length
                 ? cy._dispRawSegs[cy._dispRawSegs.length - 1].endSec
                 : cy._evalObsSec;
-              if ((!cy._dispRawSegs.length && !(cy.eval_used_fraction > 0)) || qts > lastCoveredSec || qts > cy._evalObsSec) {
+              if ((!cy._dispRawSegs.length && !(cy.eval_used_fraction > 0)) || qts > lastCoveredSec) {
                 for (const w of matchedWins) cy._winTailCost[w] += cost;
                 addConvModelTuple(cy._tailConvModelParts, conv.id, model, parts, cost);
                 addModelWinTuple(cy._tailModelWinParts, model, matchedWins, parts, cost);
@@ -2236,6 +2291,7 @@ export async function scan(roots, {
                 addModelWinTuple(cy._preModelWinParts, model, matchedWins, parts, cost);
               }
             }
+            break;
           }
         }
         if (!matchedCycle && parts !== null && cost > 0) {
@@ -2458,7 +2514,22 @@ export async function scan(roots, {
   };
 
   for (const [pk, list] of cycleAccum.entries()) {
-    for (const cy of list) settleSegmentCalls(cy);
+    for (const cy of list) {
+      settleSegmentCalls(cy);
+      if (!cy._dispRawSegs.length) continue;
+      // Trailing calls beyond the last settled delta belong exclusively to the tail.
+      let observedDelta = 0;
+      for (const seg of cy._dispRawSegs) {
+        observedDelta += seg.delta;
+        cy.observed_calls += seg.calls;
+        cy.observed_cost_usd += seg.costUsd;
+        cy.cost_partial ||= seg.costPartial;
+        cy.cost_estimated ||= seg.costEstimated;
+        for (const wk of WIN_KEYS) cy._winObsCost[wk] += seg.winCost[wk];
+        mergeModelCosts(cy._evalCostByModel, seg.costByModel);
+      }
+      cy.eval_used_fraction = roundN(observedDelta, 8);
+    }
     const poolSegments = [];
     for (let i = 0; i < Math.min(6, list.length); i += 1) {
       poolSegments.push(...list[i]._segments);
@@ -2505,7 +2576,7 @@ export async function scan(roots, {
       const isCurrent = idx === 0 && (cy._startSec !== null
         ? (nowSec >= cy._startSec && nowSec < cy._endSec)
         : (nowSec < cy._endSec));
-      const { segments, mergedMeta } = finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal);
+      const { segments, mergedMeta } = finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal, isCurrent);
       segResults.push({ cy, mergedMeta });
       return {
         cycle_start: cy.cycle_start,
