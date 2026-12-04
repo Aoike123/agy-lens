@@ -85,6 +85,8 @@ export function poolNameOverridesFromQuota(data) {
 }
 export const TABS = ['overview', 'quota', 'history'];
 export const PERIODS = ['today', 'd7', 'd30', 'all'];
+export const CYCLE_SCALES = ['cycle', 'day', 'week'];
+export const DRILL_SCALES = ['segment', 'day'];
 export const CYCLE_PERIODS = ['month', 'm3', 'all'];
 export const HISTORY_VIEWS = ['totals', 'sessions', 'list'];
 export const SESSION_PERIODS = ['all', 'd30', 'd7', 'today'];

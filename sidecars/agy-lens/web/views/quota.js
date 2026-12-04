@@ -3,6 +3,8 @@
 import {
   CHEV,
   CYCLE_PERIODS,
+  CYCLE_SCALES,
+  DRILL_SCALES,
   deltaLevel,
   errorBox,
   esc,
@@ -397,8 +399,31 @@ function fmtAxisDate(iso) {
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
+function fmtDayShort(dateStr, lang = 'en') {
+  if (!dateStr) return '—';
+  const d = parseDay(dateStr);
+  if (Number.isNaN(d.getTime())) return String(dateStr);
+  return lang === 'zh'
+    ? `${d.getMonth() + 1}/${d.getDate()}`
+    : d.toLocaleDateString('en', { month: 'short', day: 'numeric' });
+}
+
+function fmtAxisDayStr(dateStr) {
+  if (!dateStr) return '';
+  const d = parseDay(dateStr);
+  return Number.isNaN(d.getTime()) ? String(dateStr) : `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function fmtWeekShort(startStr, endStr, lang = 'en') {
+  if (!startStr && !endStr) return '—';
+  if (!endStr) return fmtDayShort(startStr, lang);
+  const a = fmtDayShort(startStr, lang);
+  const b = fmtDayShort(endStr, lang);
+  return `${a}–${b}`;
+}
+
 export function cycleKeyOf(cy) {
-  return String((cy && (cy.cycle_start || cy.reset_time || cy.observed_at)) || '');
+  return String((cy && (cy.date || cy.week_start || cy.cycle_start || cy.reset_time || cy.observed_at)) || '');
 }
 
 export function formatSegSpan(startIso, endIso, lang = 'en') {
@@ -434,13 +459,19 @@ export function pickDefaultSegIndex(segments) {
   return segments.length - 1;
 }
 
-export function renderSegmentFootHtml(seg, totalSegs, t, lang = 'en') {
+export function renderSegmentFootHtml(seg, _totalSegs, t, lang = 'en', capped = false) {
   if (!seg) return `<span class="sf-empty">${esc(t('cycleDrillNoSegs'))}</span>`;
-  const span = formatSegSpan(seg.start_at, seg.end_at, lang);
+  const span = seg.date
+    ? fmtDayShort(seg.date, lang)
+    : (seg.week_start ? fmtWeekShort(seg.week_start, seg.week_end, lang) : formatSegSpan(seg.start_at, seg.end_at, lang));
   const usedStr = fmtPctNum(num(seg.used_delta) * 100);
+  if (seg.kind === 'idle') return `<span class="sf-empty">${esc(span)} · ${esc(t('idleDay'))}</span>`;
+  const cues = [capped && t('cappedValue'), seg.is_gap && t('cycleDrillGap'),
+    seg.low_confidence && t('lowConfidence'), seg.one_sample && t('cycleDrillOneSample')].filter(Boolean);
+  const cueBadge = cues.length ? `<span class="seg-foot-gap">${esc(cues.join(' · '))}</span>` : '';
   if (seg.kind === 'external') {
     return `<span class="sf-val is-ext"><span class="seg-foot-val">${esc(t('cycleDrillExternal'))}</span></span>`
-      + '<span class="sf-tag"></span>'
+      + `<span class="sf-tag">${cueBadge}</span>`
       + `<span class="sf-span">${esc(span)}</span>`
       + `<span class="sf-spend"><span class="sf-used">${esc(t('cycleDrillUsed', usedStr))}</span></span>`
       + '<span class="sf-conc"></span>';
@@ -450,36 +481,56 @@ export function renderSegmentFootHtml(seg, totalSegs, t, lang = 'en') {
     const ratioStr = isNum(seg.burn_ratio) ? seg.burn_ratio.toFixed(1).replace(/\.0$/, '') : '';
     const badge = seg.kind === 'surge' && ratioStr
       ? `<span class="seg-foot-surge">${esc(t('cycleDrillSurge', ratioStr))}</span>`
-      : '';
+      : (seg.kind === 'slow' && !seg.low_confidence && ratioStr
+        ? `<span class="seg-foot-slow">${esc(t('cycleDrillSlow', ratioStr))}</span>`
+        : '');
     valInner = `<span class="seg-foot-val">${esc(fmtUsd(seg.implied_weekly_usd))}</span>${badge}`;
   }
-  const tagText = seg.is_gap
-    ? t('cycleDrillGap')
-    : ((seg.one_sample || (totalSegs === 1 && !seg.low_confidence))
-      ? t('cycleDrillOneSample')
-      : (seg.low_confidence ? t('cycleDrillLowSample') : ''));
   const spendStr = fmtCost(seg.cost_usd, { partial: Boolean(seg.cost_partial) }) || fmtUsd(seg.cost_usd || 0);
+  const extExtra = num(seg.external_delta) >= 0.005
+    ? `<span class="sf-sep" aria-hidden="true">·</span><span class="sf-ext">${esc(t('cycleDrillExtExtra', fmtPctNum(seg.external_delta * 100)))}</span>`
+    : '';
   const concText = seg.peak_concurrency > 0
     ? t('cycleDrillConc', seg.peak_concurrency, seg.p90_concurrency || 0)
     : '';
   return `<span class="sf-val">${valInner}</span>`
-    + `<span class="sf-tag">${tagText ? `<span class="seg-foot-gap">${esc(tagText)}</span>` : ''}</span>`
+    + `<span class="sf-tag">${cueBadge}</span>`
     + `<span class="sf-span">${esc(span)}</span>`
-    + `<span class="sf-spend"><span class="sf-cost">${esc(spendStr)}</span><span class="sf-sep" aria-hidden="true">·</span><span class="sf-used">${esc(t('cycleDrillUsed', usedStr))}</span></span>`
+    + `<span class="sf-spend"><span class="sf-cost">${esc(spendStr)}</span><span class="sf-sep" aria-hidden="true">·</span><span class="sf-used">${esc(t('cycleDrillUsed', usedStr))}</span>${extExtra}</span>`
     + `<span class="sf-conc">${concText ? esc(concText) : ''}</span>`;
 }
 
-export function renderDrillHeaderHtml(cy, poolRefVal, t) {
+function scalePills(scales, active, attr, labels) {
+  return scales.map((scale) => `<button class="pill" type="button" data-${attr}="${scale}" aria-pressed="${scale === active}">${esc(labels[scale])}</button>`).join('');
+}
+
+function drillScaleToggleHtml(active, t) {
+  const btns = DRILL_SCALES.map((scale) => (
+    `<button class="drill-seg-btn" type="button" data-drill-scale="${scale}" aria-pressed="${scale === active}">${esc(t('drillScalePills')[scale])}</button>`
+  )).join('');
+  return `<span class="drill-seg" role="group" aria-label="${esc(t('quotaScaleLabel'))}">${btns}</span>`;
+}
+
+export function renderDrillHeaderHtml(cy, poolRefVal, t, drillScale = 'segment', lang = 'en') {
   const dateLabel = fmtAxisDate(cy && (cy.cycle_start || cy.observed_at || cy.ended_at || cy.reset_time)) || '—';
   const refBase = (cy && cy.segment_baseline_usd) || poolRefVal || 0;
   const compactUsd = (v) => (v >= 100 ? `$${Math.round(v).toLocaleString('en')}` : fmtUsd(v));
+  const title = cy?.date
+    ? t('cycleDrillDayTitle', fmtDayShort(cy.date, lang))
+    : (cy?.week_start
+      ? t('cycleDrillWeekTitle', fmtWeekShort(cy.week_start, cy.week_end, lang))
+      : t(drillScale === 'day' ? 'cycleDrillDayScaleTitle' : 'cycleDrillTitle', dateLabel));
+  const toggle = cy?.daily_segments?.length >= 2 ? drillScaleToggleHtml(drillScale, t) : '';
   const navHtml = '<span class="wcy-drill-nav">'
     + `<button type="button" class="cy-back-btn" data-cy-back>&larr; ${esc(t('cycleDrillBack'))}</button>`
-    + `<span class="cy-drill-title">${esc(t('cycleDrillTitle', dateLabel))}</span>`
+    + `<span class="cy-drill-title">${esc(title)}</span>${toggle}`
     + '</span>';
+  const avgVal = (cy && isNum(cy.weekly_value_usd) && cy.weekly_value_usd > 0)
+    ? cy.weekly_value_usd
+    : (cy && isNum(cy.implied_weekly_usd) && cy.implied_weekly_usd > 0 ? cy.implied_weekly_usd : 0);
   const statBits = [];
-  if (cy && isNum(cy.weekly_value_usd) && cy.weekly_value_usd > 0) {
-    statBits.push(`<span>${esc(t('cycleDrillAvg', compactUsd(cy.weekly_value_usd)))}</span>`);
+  if (avgVal > 0) {
+    statBits.push(`<span>${esc(t('cycleDrillAvg', compactUsd(avgVal)))}</span>`);
   }
   if (refBase > 0) {
     statBits.push(`<span>${esc(t('cycleDrillBase', compactUsd(refBase)))}</span>`);
@@ -490,42 +541,93 @@ export function renderDrillHeaderHtml(cy, poolRefVal, t) {
   return `<div class="wcy-head-drill num">${navHtml}${statsHtml}</div>`;
 }
 
-export function renderCycleDrillHtml(cy, poolRefVal = 0, activeIdx = -1, t, lang = 'en') {
-  const segs = Array.isArray(cy && cy.segments) ? cy.segments : [];
+function drillBars(cy, drillScale) {
+  if (drillScale === 'day' && cy?.daily_segments?.length >= 2) return cy.daily_segments;
+  return cy?.days || cy?.segments || [];
+}
+
+export function renderCycleDrillHtml(cy, poolRefVal = 0, activeIdx = -1, t, lang = 'en', drillScale = 'segment') {
+  if (cy?.kind === 'idle' && !cy.days?.length) return `<div class="seg-empty">${esc(t('idleDay'))}</div>`;
+  const bars = drillBars(cy, drillScale);
+  const isDayBars = Boolean(cy?.days?.length || (drillScale === 'day' && cy?.daily_segments?.length >= 2));
+  return renderBars(bars, cy?.segment_baseline_usd || poolRefVal, activeIdx, t, lang, {
+    layout: isDayBars ? 'uniform' : 'proportional',
+    axisMode: isDayBars ? 'day' : 'time',
+  });
+}
+
+function chartCeiling(confident, base, fallback) {
+  const raw = confident.length ? confident : fallback;
+  const values = (base > 0 && raw.length) ? [...raw, base] : (raw.length ? raw : (base > 0 ? [base] : []));
+  const sample = values.slice().sort((a, b) => a - b);
+  if (!sample.length) return base || 0;
+  const median = sample[Math.floor((sample.length - 1) / 2)] || 0;
+  const maxVal = sample[sample.length - 1] || 0;
+  const cap = Math.max(base, median) * 2.6;
+  if (maxVal <= cap) return Math.max(base, maxVal);
+  const p90 = sample[Math.ceil(sample.length * 0.9) - 1] || 0;
+  return Math.max(base, Math.min(cap, Math.max(p90, median)));
+}
+
+function renderBars(segs, baseVal, activeIdx, t, lang, opts = {}) {
+  const { overviewPool = null, layout = 'proportional', axisMode = 'time' } = typeof opts === 'string'
+    ? { overviewPool: opts }
+    : (opts || {});
   if (!segs.length) {
     return `<div class="seg-empty">${esc(t('cycleDrillNoSegs'))}</div>`;
   }
   const selIdx = activeIdx >= 0 && activeIdx < segs.length ? activeIdx : pickDefaultSegIndex(segs);
-  const baseVal = (cy && cy.segment_baseline_usd) || poolRefVal || 0;
-  let maxY = baseVal > 0 ? baseVal : 0;
-  for (const s of segs) {
-    if (s && isNum(s.implied_weekly_usd) && s.implied_weekly_usd > maxY) {
-      maxY = s.implied_weekly_usd;
-    }
-  }
+  const valued = segs.filter((s) => s.kind !== 'external' && s.kind !== 'idle' && s.implied_weekly_usd > 0);
+  const confident = valued.filter((s) => !s.low_confidence && !s.is_gap).map((s) => s.implied_weekly_usd);
+  const maxY = chartCeiling(confident, baseVal, valued.map((s) => s.implied_weekly_usd));
   const totalDelta = segs.reduce((acc, s) => acc + Math.max(0.005, num(s && s.used_delta)), 0) || segs.length;
   const refBottomPct = maxY > 0 && baseVal > 0 ? Math.max(2, Math.min(98, (baseVal / maxY) * 100)) : null;
   const refLine = refBottomPct !== null
     ? `<div class="seg-ref-line" style="bottom:${refBottomPct.toFixed(1)}%" aria-hidden="true"></div>`
     : '';
+  const isUniform = layout === 'uniform';
+  const isScroll = segs.length > 35;
 
   const bars = segs.map((s, idx) => {
-    const flexW = Math.max(8, (Math.max(0.005, num(s.used_delta)) / totalDelta) * 100);
-    const hasVal = isNum(s.implied_weekly_usd) && s.implied_weekly_usd > 0 && maxY > 0;
-    const hPct = hasVal ? Math.max(6, Math.min(100, (s.implied_weekly_usd / maxY) * 100)) : (s.kind === 'external' ? 100 : 12);
+    const isIdle = s.kind === 'idle';
+    const flexW = isUniform
+      ? 1
+      : Math.max(3, (Math.max(0.005, num(s.used_delta)) / totalDelta) * 100);
+    const hasVal = !isIdle && isNum(s.implied_weekly_usd) && s.implied_weekly_usd > 0 && maxY > 0;
+    const hPct = isIdle
+      ? 0
+      : (hasVal ? Math.max(6, Math.min(100, (s.implied_weekly_usd / maxY) * 100)) : (s.kind === 'external' ? 100 : 12));
     const cls = ['sbar'];
-    if (s.kind === 'external') cls.push('is-ext');
+    if (isIdle) cls.push('is-idle');
+    else if (s.kind === 'external') cls.push('is-ext');
     else if (s.kind === 'surge') cls.push('is-surge');
     else if (s.kind === 'slow') cls.push('is-slow');
+    const capped = hasVal && s.implied_weekly_usd > maxY;
+    if (capped) cls.push('is-capped');
+    if (s.low_confidence) cls.push('is-low');
+    if (s.is_gap) cls.push('is-gap');
     if (idx === selIdx) cls.push('is-active');
     const ratioStr = s.kind === 'surge' && isNum(s.burn_ratio) ? s.burn_ratio.toFixed(1).replace(/\.0$/, '') : '';
-    const tagHtml = ratioStr && hPct >= 18 ? `<span class="sbar-tag">${esc(ratioStr)}×</span>` : '';
-    const tipParts = [formatSegSpan(s.start_at, s.end_at, lang)];
-    if (s.kind === 'external') tipParts.push(t('cycleDrillExternal'));
+    const tagHtml = ratioStr && ratioStr.length <= 4 && hPct >= 20 && segs.length <= 14 && (isUniform || flexW >= 7)
+      ? `<span class="sbar-tag">${esc(ratioStr)}×</span>`
+      : '';
+    const spanTxt = s.date
+      ? fmtDayShort(s.date, lang)
+      : (s.week_start ? fmtWeekShort(s.week_start, s.week_end, lang) : formatSegSpan(s.start_at, s.end_at, lang));
+    const tipParts = [spanTxt];
+    if (isIdle) tipParts.push(t('idleDay'));
+    else if (s.kind === 'external') tipParts.push(t('cycleDrillExternal'));
     else if (hasVal) tipParts.push(fmtUsd(s.implied_weekly_usd));
-    tipParts.push(t('cycleDrillUsed', fmtPctNum(num(s.used_delta) * 100)));
+    if (!isIdle) tipParts.push(t('cycleDrillUsed', fmtPctNum(num(s.used_delta) * 100)));
     if (s.peak_concurrency > 0) tipParts.push(t('cycleDrillConc', s.peak_concurrency, s.p90_concurrency || 0));
-    return `<div class="${cls.join(' ')}" data-seg-idx="${idx}" style="flex:${flexW.toFixed(2)} 1 0" aria-label="${esc(tipParts.join(' · '))}">`
+    if (capped) tipParts.push(t('cappedValue'));
+    if (s.low_confidence) tipParts.push(t('lowConfidence'));
+    const canDrill = overviewPool !== null && !isIdle && ((Array.isArray(s.days) && s.days.length > 0) || (Array.isArray(s.segments) && s.segments.length > 0));
+    const oxPct = `${(((idx + 0.5) / segs.length) * 100).toFixed(1)}%`;
+    const open = canDrill ? ` role="button" data-cy-pool="${esc(overviewPool)}" data-cy-key="${esc(cycleKeyOf(s))}" data-cy-ox="${oxPct}"` : '';
+    const barKeyAttr = overviewPool !== null ? ` data-bar-key="${esc(cycleKeyOf(s))}"` : '';
+    const styleVal = isUniform ? 'flex:1 1 0' : `flex:${flexW.toFixed(2)} 1 0`;
+    return `<div class="${cls.join(' ')}" tabindex="0"${open}${barKeyAttr} data-seg-idx="${idx}" title="${esc(tipParts.join(' · '))}" style="${styleVal}" aria-label="${esc(tipParts.join(' · '))}">`
       + `<div class="sbar-fill" style="height:${hPct.toFixed(1)}%">${tagHtml}</div></div>`;
   }).join('');
 
@@ -533,12 +635,35 @@ export function renderCycleDrillHtml(cy, poolRefVal = 0, activeIdx = -1, t, lang
     const d = parseDate(iso);
     return d ? `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : '';
   };
-  const xHtml = `<div class="seg-x"><span>${esc(fmtX(segs[0].start_at))}</span><span>${esc(fmtX(segs[segs.length - 1].end_at))}</span></div>`;
+  let leftX = '';
+  let rightX = '';
+  if (axisMode === 'day') {
+    leftX = fmtAxisDayStr(segs[0].date) || fmtAxisDate(segs[0].start_at);
+    rightX = fmtAxisDayStr(segs[segs.length - 1].date) || fmtAxisDate(segs[segs.length - 1].end_at);
+  } else if (axisMode === 'week') {
+    leftX = fmtAxisDayStr(segs[0].week_start) || fmtAxisDate(segs[0].start_at);
+    rightX = fmtAxisDayStr(segs[segs.length - 1].week_end) || fmtAxisDate(segs[segs.length - 1].end_at);
+  } else {
+    const firstD = parseDate(segs[0].start_at);
+    const lastD = parseDate(segs[segs.length - 1].end_at);
+    const sameDay = firstD && lastD
+      && firstD.getFullYear() === lastD.getFullYear()
+      && firstD.getMonth() === lastD.getMonth()
+      && firstD.getDate() === lastD.getDate();
+    leftX = fmtX(segs[0].start_at);
+    rightX = sameDay && lastD ? `${pad2(lastD.getHours())}:${pad2(lastD.getMinutes())}` : fmtX(segs[segs.length - 1].end_at);
+  }
+  const xHtml = `<div class="seg-x"><span>${esc(leftX)}</span><span>${esc(rightX)}</span></div>`;
   const yHtml = maxY > 0
     ? `<div class="seg-y" aria-hidden="true"><span>${esc(fmtAxisUsd(maxY))}</span><span>${esc(fmtAxisUsd(maxY / 2))}</span><span>0</span></div>`
     : '<div class="seg-y" aria-hidden="true"></div>';
-  const footHtml = `<div class="seg-foot num">${renderSegmentFootHtml(segs[selIdx], segs.length, t, lang)}</div>`;
-  return `<div class="seg-chart">${xHtml}${yHtml}<div class="seg-plot">${refLine}${bars}</div></div>${footHtml}`;
+  const plotCls = `seg-plot${isUniform ? ' is-uniform' : ''}${segs.length > 14 ? ' dense' : ''}${isScroll ? ' is-scroll' : ''}`;
+  const plotHtml = `<div class="${plotCls}" style="--bar-count:${segs.length}">${refLine}${bars}</div>`;
+  const plotWrap = isScroll ? `<div class="seg-scroll">${plotHtml}</div>` : plotHtml;
+  const activeSeg = segs[selIdx];
+  const activeCapped = Boolean(activeSeg && activeSeg.kind !== 'external' && activeSeg.kind !== 'idle' && maxY > 0 && activeSeg.implied_weekly_usd > maxY);
+  const footHtml = `<div class="seg-foot num">${renderSegmentFootHtml(activeSeg, segs.length, t, lang, activeCapped)}</div>`;
+  return `<div class="seg-chart">${xHtml}${yHtml}${plotWrap}</div>${footHtml}`;
 }
 
 function cycleOverlapsRange(cy, minDay, endDay) {
@@ -650,8 +775,11 @@ function cycleBarChart(list, endDay, period, t, lang, pk = '', drillEntry = null
   const refCy = isValuedCycle(curCy)
     ? curCy
     : ([...shown].reverse().find(isValuedCycle) || list.find(isValuedCycle) || null);
-  const hasRef = !!(refCy && stats.maxVal > 0);
-  const refRows = hasRef ? Math.max(1, Math.min(rows, Math.round((refCy.weekly_value_usd / stats.maxVal) * rows))) : 0;
+  const valued = shown.filter(isValuedCycle);
+  const maxY = chartCeiling(valued.filter((c) => !c.cost_partial).map((c) => c.weekly_value_usd),
+    refCy?.segment_baseline_usd || 0, valued.map((c) => c.weekly_value_usd));
+  const hasRef = !!(refCy && maxY > 0);
+  const refRows = hasRef ? Math.max(1, Math.min(rows, Math.round((refCy.weekly_value_usd / maxY) * rows))) : 0;
 
   const emptyCells = '<span class="cell l0"></span>'.repeat(rows);
   let barsHtml = '';
@@ -661,10 +789,10 @@ function cycleBarChart(list, endDay, period, t, lang, pk = '', drillEntry = null
   }
   for (let i = 0; i < shown.length; i += 1) {
     const cy = shown[i];
-    const hasVal = isNum(cy.weekly_value_usd) && cy.weekly_value_usd > 0 && stats.maxVal > 0;
+    const hasVal = isNum(cy.weekly_value_usd) && cy.weekly_value_usd > 0 && maxY > 0;
     const isRefBar = cy === refCy;
-    const litRows = hasVal ? Math.max(1, Math.min(rows, Math.round((cy.weekly_value_usd / stats.maxVal) * rows))) : 0;
-    const lvl = hasVal ? cycleHeatLevel(cy.weekly_value_usd, stats.maxVal) : 0;
+    const litRows = hasVal ? Math.max(1, Math.min(rows, Math.round((cy.weekly_value_usd / maxY) * rows))) : 0;
+    const lvl = hasVal ? cycleHeatLevel(cy.weekly_value_usd, maxY) : 0;
     let cells = '';
     for (let r = rows - 1; r >= 0; r -= 1) {
       if (hasVal && r < litRows) {
@@ -676,15 +804,16 @@ function cycleBarChart(list, endDay, period, t, lang, pk = '', drillEntry = null
         cells += '<span class="cell l0"></span>';
       }
     }
-    const tip = cycleBarTip(cy, t, lang);
+    const capped = hasVal && cy.weekly_value_usd > maxY;
+    const tip = cycleBarTip(cy, t, lang) + (capped ? ` · ${t('cappedValue')}` : '');
     const colIdx = ghostCols + i;
     const oxPct = `${(((colIdx + 0.5) / cols) * 100).toFixed(1)}%`;
     const cKey = cycleKeyOf(cy);
-    barsHtml += `<div class="cbar${cy.is_current ? ' cur' : ''}${!hasVal ? ' unvalued' : ''}" data-cy-pool="${esc(pk)}" data-cy-key="${esc(cKey)}" data-cy-ox="${oxPct}" role="button" tabindex="0" title="${esc(tip)}">${cells}</div>`;
+    barsHtml += `<div class="cbar${capped ? ' is-capped' : ''}${cy.is_current ? ' cur' : ''}${!hasVal ? ' unvalued' : ''}" data-cy-pool="${esc(pk)}" data-cy-key="${esc(cKey)}" data-cy-ox="${oxPct}" role="button" tabindex="0" title="${esc(tip)}">${cells}</div>`;
   }
 
-  const yHtml = stats.maxVal > 0
-    ? `<div class="cy-y" aria-hidden="true"><span>${esc(fmtAxisUsd(stats.maxVal))}</span><span>${esc(fmtAxisUsd(stats.maxVal / 2))}</span><span>0</span></div>`
+  const yHtml = maxY > 0
+    ? `<div class="cy-y" aria-hidden="true"><span>${esc(fmtAxisUsd(maxY))}</span><span>${esc(fmtAxisUsd(maxY / 2))}</span><span>0</span></div>`
     : '<div class="cy-y" aria-hidden="true"></div>';
   const xHtml = cycleBarXAxis(cols, shown, modeCls);
   const summary = period === 'all'
@@ -696,18 +825,16 @@ function cycleBarChart(list, endDay, period, t, lang, pk = '', drillEntry = null
     ? t('cycleSummaryTip', fmtUsd(stats.totalVal), fmtUsd(stats.totalVal / stats.valuedCount))
     : '';
   const quotaHtml = cycleQuotaStripHtml(cycleQuotaSummary(shown, liveWeekly), t, lang);
-  const overviewHtml = `<div class="cy-overview"><div class="cy-chart">${xHtml}${yHtml}<div class="cy-cols${modeCls ? ` ${modeCls}` : ''}" style="--cols:${cols};--rows:${rows}">${barsHtml}</div></div>${cycleDiffFooter(summary, summaryTip, t)}${quotaHtml}</div>`;
-
-  const drilledCy = drillEntry && drillEntry.cycleKey
-    ? (shown.find((c) => cycleKeyOf(c) === drillEntry.cycleKey) || list.find((c) => cycleKeyOf(c) === drillEntry.cycleKey) || null)
-    : null;
+  const drilledCy = drillEntry && (shown.find((c) => cycleKeyOf(c) === drillEntry.cycleKey) || list.find((c) => cycleKeyOf(c) === drillEntry.cycleKey) || null);
   const isDrilled = Boolean(drilledCy);
+  const overviewHtml = `<div class="cy-overview" aria-hidden="${isDrilled}"${isDrilled ? ' inert' : ''}><div class="cy-chart">${xHtml}${yHtml}<div class="cy-cols${modeCls ? ` ${modeCls}` : ''}" style="--cols:${cols};--rows:${rows}">${barsHtml}</div></div>${cycleDiffFooter(summary, summaryTip, t)}${quotaHtml}</div>`;
+
   const oxStyle = drillEntry && drillEntry.ox ? ` style="--ox:${esc(drillEntry.ox)}"` : '';
   const refVal = (refCy && refCy.weekly_value_usd) || stats.maxVal || 0;
   const drillBody = isDrilled
-    ? renderCycleDrillHtml(drilledCy, refVal, drillEntry.activeIdx, t, lang)
+    ? renderCycleDrillHtml(drilledCy, refVal, drillEntry.activeIdx, t, lang, drillEntry.drillScale)
     : '';
-  const stageHtml = `<div class="cy-stage" data-ref-val="${refVal}"${oxStyle}>${overviewHtml}<div class="cy-drill" aria-hidden="${!isDrilled}">${drillBody}</div></div>`;
+  const stageHtml = `<div class="cy-stage" data-ref-val="${refVal}"${oxStyle}>${overviewHtml}<div class="cy-drill" aria-hidden="${!isDrilled}"${isDrilled ? '' : ' inert'}>${drillBody}</div></div>`;
   return {
     html: stageHtml,
     maxVal: stats.maxVal,
@@ -716,7 +843,28 @@ function cycleBarChart(list, endDay, period, t, lang, pk = '', drillEntry = null
   };
 }
 
-export function weeklyCyclesHtml(historyData, _openKeys, t, lang, poolOrder = null, { period = 'month', anchorIso = null, activeDrills = null, liveWeeklyMap = null } = {}) {
+function calendarChart(scales, scale, endDay, period, t, lang, pk, state) {
+  const all = (scale === 'day' ? scales?.daily : scales?.weekly) || [];
+  const lower = period === 'month' ? new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - 29)
+    : new Date(endDay.getFullYear(), endDay.getMonth() - 3, endDay.getDate() + 1);
+  const upper = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() + 1);
+  const shown = period === 'all' ? all : all.filter((s) => tsOf(s.start_at) < +upper && (tsOf(s.end_at) > +lower || tsOf(s.start_at) === +lower));
+  const refVal = scales?.baseline_usd || 0;
+  const drilledCy = state && (shown.find((s) => cycleKeyOf(s) === state.cycleKey) || all.find((s) => cycleKeyOf(s) === state.cycleKey) || null);
+  const isDrilled = Boolean(drilledCy);
+  const overview = renderBars(shown, refVal, -1, t, lang, {
+    overviewPool: pk,
+    layout: 'uniform',
+    axisMode: scale === 'day' ? 'day' : 'week',
+  });
+  const detail = isDrilled ? renderCycleDrillHtml(drilledCy, refVal, state.activeIdx, t, lang) : '';
+  const summary = t(scale === 'day' ? 'dailySummary' : 'weeklySummary', fmtInt(shown.length, lang));
+  const oxStyle = state && state.ox ? ` style="--ox:${esc(state.ox)}"` : '';
+  const html = `<div class="cy-stage" data-ref-val="${refVal}"${oxStyle}><div class="cy-overview" aria-hidden="${isDrilled}"${isDrilled ? ' inert' : ''}>${overview}</div><div class="cy-drill" aria-hidden="${!isDrilled}"${isDrilled ? '' : ' inert'}>${detail}</div></div>`;
+  return { html, drilledCy, refVal, summary };
+}
+
+export function weeklyCyclesHtml(historyData, _openKeys, t, lang, poolOrder = null, { period = 'month', scale = 'cycle', anchorIso = null, activeDrills = null, liveWeeklyMap = null } = {}) {
   const cyclesMap = historyData && !historyData.error && historyData.weekly_cycles && typeof historyData.weekly_cycles === 'object'
     ? historyData.weekly_cycles
     : null;
@@ -738,12 +886,18 @@ export function weeklyCyclesHtml(historyData, _openKeys, t, lang, poolOrder = nu
   if (!orderedPools.length) return '';
 
   const p = CYCLE_PERIODS.includes(period) ? period : 'month';
+  const s = CYCLE_SCALES.includes(scale) ? scale : 'cycle';
   const endDay = resolveAnchorDay(historyData, cyclesMap, orderedPools, anchorIso);
   const pn = poolNameDict(t, false);
   const pillLabels = t('cyclePills');
   const pills = CYCLE_PERIODS.map((k) => {
     const on = k === p;
     return `<button class="pill" type="button" role="tab" data-qperiod="${k}" aria-selected="${on}" tabindex="${on ? 0 : -1}">${esc(pillLabels[k])}</button>`;
+  }).join('');
+  const scaleLabels = t('quotaScalePills');
+  const scaleTabs = CYCLE_SCALES.map((k) => {
+    const on = k === s;
+    return `<button class="seg-btn" type="button" role="tab" data-qscale="${k}" aria-selected="${on}" tabindex="${on ? 0 : -1}">${esc(scaleLabels[k])}</button>`;
   }).join('');
 
   const sections = [];
@@ -753,7 +907,8 @@ export function weeklyCyclesHtml(historyData, _openKeys, t, lang, poolOrder = nu
     const color = poolColor(pk, poolIdx);
     const drillEntry = activeDrills && activeDrills.get ? activeDrills.get(pk) : null;
     const liveWeekly = liveWeeklyMap && liveWeeklyMap[pk] ? liveWeeklyMap[pk] : null;
-    const chart = cycleBarChart(list, endDay, p, t, lang, pk, drillEntry, liveWeekly);
+    const chart = s === 'cycle' ? cycleBarChart(list, endDay, p, t, lang, pk, drillEntry, liveWeekly)
+      : calendarChart(historyData.quota_scales?.[pk], s, endDay, p, t, lang, pk, drillEntry);
 
     const latest = list[0] || null;
     const peakStr = chart.maxVal > 0 ? t('cyclePeak', fmtUsd(chart.maxVal)) : '';
@@ -769,8 +924,14 @@ export function weeklyCyclesHtml(historyData, _openKeys, t, lang, poolOrder = nu
     const dTip = latest && isNum(latest.prev_weekly_value_usd) ? t('deltaTip', fmtUsd(latest.prev_weekly_value_usd)) : '';
     const deltaHtml = dStr ? `<span class="wdelta${dLvl ? ` ${dLvl}` : ''}"${dTip ? ` title="${esc(dTip)}"` : ''}>${esc(dStr)}</span>` : '';
     const joinedMeta = [peakHtml, curHtml].filter(Boolean).join('<span class="wcy-sep" aria-hidden="true">·</span>');
-    const overMeta = joinedMeta || deltaHtml ? `<div class="wcy-head-over">${joinedMeta}${deltaHtml}</div>` : '';
-    const drillMeta = chart.drilledCy ? renderDrillHeaderHtml(chart.drilledCy, chart.refVal, t) : '';
+    const compactBase = (v) => (v >= 100 ? `$${Math.round(v).toLocaleString('en')}` : fmtUsd(v));
+    const calBaseHtml = chart.summary && chart.refVal > 0
+      ? `<span class="wcy-sep" aria-hidden="true">·</span><span>${esc(t('cycleDrillBase', compactBase(chart.refVal)))}</span>`
+      : '';
+    const overMeta = chart.summary
+      ? `<div class="wcy-head-over"><span>${esc(chart.summary)}</span>${calBaseHtml}</div>`
+      : (joinedMeta || deltaHtml ? `<div class="wcy-head-over">${joinedMeta}${deltaHtml}</div>` : '');
+    const drillMeta = chart.drilledCy ? renderDrillHeaderHtml(chart.drilledCy, chart.refVal, t, drillEntry?.drillScale, lang) : '';
     const metaHtml = overMeta || drillMeta ? `<div class="wcy-pool-meta num">${overMeta}${drillMeta}</div>` : '';
 
     sections.push(`<div class="wcy-pool${chart.drilledCy ? ' is-drill' : ''}" data-pool="${esc(pk)}" style="--heat-c:${color}">`
@@ -784,6 +945,7 @@ export function weeklyCyclesHtml(historyData, _openKeys, t, lang, poolOrder = nu
       <div class="pool-label">${esc(t('cycleHistoryHeading'))}</div>
       <div class="period-bar" role="tablist" aria-label="${esc(t('periodBarAria'))}">${pills}</div>
     </div>
+    <div class="seg wcy-scale" role="tablist" aria-label="${esc(t('quotaScaleLabel'))}">${scaleTabs}</div>
     <div class="wcycles-body">${sections.join('')}</div>
   </section>`;
 }
@@ -884,6 +1046,7 @@ export function renderQuotaHtml({
   error,
   openKeys,
   cyclePeriod = 'month',
+  cycleScale = 'cycle',
   activeDrills = null,
   wakeState = null,
   wakeToggleBusy = null,
@@ -920,6 +1083,7 @@ export function renderQuotaHtml({
     const poolOrder = limitedPools.map((p) => p && p.category).filter(Boolean);
     const cyclesHtml = weeklyCyclesHtml(historyData, openKeys, t, lang, poolOrder, {
       period: cyclePeriod,
+      scale: cycleScale,
       anchorIso: data.fetched_at,
       activeDrills,
       liveWeeklyMap: liveWeeklyMapFromQuota(data),
@@ -967,7 +1131,8 @@ export function createQuotaController({
   const wakeToggleBusy = new Set();
   const wakeNotices = new Map(); // pk -> { ok, text }
   const drillState = new Map(); // pk -> { cycleKey, ox, activeIdx }
-  const leaveTimers = new Map(); // pk -> timerId
+  const storedScale = store?.get('ctx.cycleScale', 'cycle');
+  let cycleScale = CYCLE_SCALES.includes(storedScale) ? storedScale : 'cycle';
   let cyclePeriod = store && CYCLE_PERIODS.includes(store.get('ctx.cyclePeriod', 'month'))
     ? store.get('ctx.cyclePeriod', 'month')
     : 'month';
@@ -1040,78 +1205,105 @@ export function createQuotaController({
     }
   }
 
-  function clearLeaveTimer(pk) {
-    const id = leaveTimers.get(pk);
-    if (id) {
-      clearTimeout(id);
-      leaveTimers.delete(pk);
-    }
+  function scaleEntries(pk) {
+    const hist = getHistoryData();
+    if (cycleScale === 'cycle') return hist?.weekly_cycles?.[pk] || [];
+    return hist?.quota_scales?.[pk]?.[cycleScale === 'day' ? 'daily' : 'weekly'] || [];
   }
 
-  function closeDrill(pk, poolEl = null) {
-    clearLeaveTimer(pk);
+  function poolElement(pk) {
+    if (!pane || typeof pane.querySelectorAll !== 'function') return null;
+    return [...pane.querySelectorAll('.wcy-pool')].find((el) => el.dataset.pool === pk) || null;
+  }
+
+  function poolRefValue(poolEl, pk) {
+    const stageEl = poolEl?.querySelector('.cy-stage');
+    const refAttr = Number(stageEl?.getAttribute('data-ref-val') || 0);
+    if (Number.isFinite(refAttr) && refAttr > 0) return refAttr;
+    const hist = getHistoryData();
+    return hist?.quota_scales?.[pk]?.baseline_usd || hist?.weekly_value_usd?.[pk] || 0;
+  }
+
+  function closeDrill(pk, focus = true) {
+    const key = drillState.get(pk)?.cycleKey;
     drillState.delete(pk);
-    const el = poolEl || (pane && pane.querySelector ? pane.querySelector(`.wcy-pool[data-pool="${pk}"]`) : null);
-    if (!el) return;
-    el.classList.remove('is-drill');
-    const drillEl = el.querySelector('.cy-drill');
-    const overEl = el.querySelector('.cy-overview');
-    if (drillEl) drillEl.setAttribute('aria-hidden', 'true');
-    if (overEl) overEl.setAttribute('aria-hidden', 'false');
+    const poolEl = poolElement(pk);
+    if (poolEl && poolEl.classList?.contains('is-drill')) {
+      poolEl.classList.remove('is-drill');
+      const drillEl = poolEl.querySelector('.cy-drill');
+      const overEl = poolEl.querySelector('.cy-overview');
+      if (drillEl) {
+        drillEl.setAttribute('aria-hidden', 'true');
+        if (typeof drillEl.setAttribute === 'function') drillEl.setAttribute('inert', '');
+      }
+      if (overEl) {
+        overEl.setAttribute('aria-hidden', 'false');
+        overEl.removeAttribute?.('inert');
+      }
+    } else if (loader.data || loader.error) {
+      paint();
+    }
+    if (!focus) return;
+    const bars = poolElement(pk)?.querySelectorAll('[data-cy-key]') || [];
+    [...bars].find((b) => b.dataset.cyKey === key)?.focus();
   }
 
-  function openDrill(barEl) {
-    if (!barEl || !pane) return;
-    const pk = barEl.getAttribute('data-cy-pool') || '';
-    const cycleKey = barEl.getAttribute('data-cy-key') || '';
-    const ox = barEl.getAttribute('data-cy-ox') || '50%';
-    if (!pk || !cycleKey) return;
-    const poolEl = barEl.closest('.wcy-pool');
-    if (!poolEl) return;
-
-    clearLeaveTimer(pk);
-    const cur = drillState.get(pk);
-    if (poolEl.classList.contains('is-drill') && cur && cur.cycleKey === cycleKey) {
-      closeDrill(pk, poolEl);
+  function renderPoolDrillInPlace(poolEl, pk, cy, state, { animate = false } = {}) {
+    const stageEl = poolEl?.querySelector('.cy-stage');
+    const drillEl = poolEl?.querySelector('.cy-drill');
+    const overEl = poolEl?.querySelector('.cy-overview');
+    const metaEl = poolEl?.querySelector('.wcy-pool-meta') || poolEl?.querySelector('.wcy-pool-head');
+    if (!stageEl || !drillEl) {
+      paint();
       return;
     }
-
-    const hist = getHistoryData();
-    const list = hist && hist.weekly_cycles && Array.isArray(hist.weekly_cycles[pk]) ? hist.weekly_cycles[pk] : [];
-    const cy = list.find((c) => cycleKeyOf(c) === cycleKey);
-    if (!cy) return;
-
-    const stageEl = poolEl.querySelector('.cy-stage');
-    const drillEl = poolEl.querySelector('.cy-drill');
-    const overEl = poolEl.querySelector('.cy-overview');
-    const metaEl = poolEl.querySelector('.wcy-pool-meta') || poolEl.querySelector('.wcy-pool-head');
-    if (!stageEl || !drillEl) return;
-
-    const refAttr = Number(stageEl.getAttribute('data-ref-val') || 0);
-    const poolRefVal = Number.isFinite(refAttr) && refAttr > 0 ? refAttr : ((hist.weekly_value_usd && hist.weekly_value_usd[pk]) || 0);
-    const activeIdx = pickDefaultSegIndex(cy.segments);
-    drillState.set(pk, { cycleKey, ox, activeIdx });
-
-    if (stageEl.style && typeof stageEl.style.setProperty === 'function') {
-      stageEl.style.setProperty('--ox', ox);
-    } else {
-      stageEl.setAttribute('style', `--ox:${ox}`);
-    }
+    const refVal = poolRefValue(poolEl, pk);
     const t = getT();
     const lang = getLang();
-    drillEl.innerHTML = renderCycleDrillHtml(cy, poolRefVal, activeIdx, t, lang);
+    if (state.ox) {
+      if (stageEl.style && typeof stageEl.style.setProperty === 'function') {
+        stageEl.style.setProperty('--ox', state.ox);
+      } else {
+        stageEl.setAttribute('style', `--ox:${state.ox}`);
+      }
+    }
+    drillEl.innerHTML = renderCycleDrillHtml(cy, refVal, state.activeIdx, t, lang, state.drillScale);
     drillEl.setAttribute('aria-hidden', 'false');
-    if (overEl) overEl.setAttribute('aria-hidden', 'true');
-
+    drillEl.removeAttribute?.('inert');
+    if (overEl) {
+      overEl.setAttribute('aria-hidden', 'true');
+      overEl.setAttribute?.('inert', '');
+    }
     if (metaEl) {
-      const nextHeadHtml = renderDrillHeaderHtml(cy, poolRefVal, t);
+      const nextHeadHtml = renderDrillHeaderHtml(cy, refVal, t, state.drillScale, lang);
       metaEl.innerHTML = `${metaEl.innerHTML.replace(/<div class="wcy-head-drill\b[\s\S]*$/i, '')}${nextHeadHtml}`;
     }
-
-    if (!poolEl.classList.contains('is-drill')) {
-      void drillEl.offsetWidth; // flush pre-transition scaleX(.18) frame so CSS transition blooms smoothly
+    if (animate && !poolEl.classList.contains('is-drill')) {
+      void drillEl.offsetWidth; // flush pre-transition scaleX(.18) frame so origin-aware bloom animates cleanly
       poolEl.classList.add('is-drill');
     }
+  }
+
+  function openDrill(bar) {
+    const { cyPool: pk, cyKey: cycleKey, cyOx: ox } = bar.dataset;
+    if (!pk || !cycleKey) return;
+    const poolEl = bar.closest('.wcy-pool') || poolElement(pk);
+    const cur = drillState.get(pk);
+    if (poolEl?.classList?.contains('is-drill') && cur && cur.cycleKey === cycleKey) {
+      closeDrill(pk);
+      return;
+    }
+    const cy = scaleEntries(pk).find((c) => cycleKeyOf(c) === cycleKey);
+    if (!cy) return;
+    const activeIdx = pickDefaultSegIndex(drillBars(cy, 'segment'));
+    const state = { cycleKey, ox: ox || '50%', drillScale: 'segment', activeIdx };
+    drillState.set(pk, state);
+    if (poolEl) {
+      renderPoolDrillInPlace(poolEl, pk, cy, state, { animate: true });
+    } else {
+      paint();
+    }
+    poolElement(pk)?.querySelector('[data-cy-back]')?.focus();
   }
 
   function paint() {
@@ -1121,6 +1313,7 @@ export function createQuotaController({
       error: loader.error,
       openKeys,
       cyclePeriod,
+      cycleScale,
       activeDrills: drillState,
       wakeState,
       wakeToggleBusy,
@@ -1133,8 +1326,6 @@ export function createQuotaController({
 
   function setCyclePeriod(k, focusBtn = false) {
     if (!CYCLE_PERIODS.includes(k) || k === cyclePeriod) return;
-    for (const id of leaveTimers.values()) clearTimeout(id);
-    leaveTimers.clear();
     drillState.clear();
     cyclePeriod = k;
     if (store) store.set('ctx.cyclePeriod', k);
@@ -1143,6 +1334,15 @@ export function createQuotaController({
       const btn = pane.querySelector(`.pill[data-qperiod="${k}"]`);
       if (btn) btn.focus();
     }
+  }
+
+  function setCycleScale(k, focusBtn = false) {
+    if (!CYCLE_SCALES.includes(k) || k === cycleScale) return;
+    cycleScale = k;
+    drillState.clear();
+    store?.set('ctx.cycleScale', k);
+    if (loader.data || loader.error) paint();
+    if (focusBtn) pane.querySelector(`[data-qscale="${k}"]`)?.focus();
   }
 
   if (pane && typeof pane.addEventListener === 'function') {
@@ -1157,11 +1357,30 @@ export function createQuotaController({
       if (backBtn) {
         const poolEl = backBtn.closest('.wcy-pool');
         const pk = poolEl ? (poolEl.getAttribute('data-pool') || '') : '';
-        if (pk) closeDrill(pk, poolEl);
+        if (pk) closeDrill(pk);
         return;
       }
-      const bar = e.target && e.target.closest ? e.target.closest('.cbar[data-cy-key]') : null;
+      const toggle = e.target.closest?.('[data-drill-scale]');
+      if (toggle) {
+        const poolEl = toggle.closest('.wcy-pool');
+        const pk = poolEl?.dataset.pool;
+        const state = drillState.get(pk);
+        const nextScale = toggle.dataset.drillScale;
+        if (!state || !DRILL_SCALES.includes(nextScale) || state.drillScale === nextScale) return;
+        state.drillScale = nextScale;
+        const cy = scaleEntries(pk).find((c) => cycleKeyOf(c) === state.cycleKey);
+        state.activeIdx = cy ? pickDefaultSegIndex(drillBars(cy, nextScale)) : -1;
+        if (poolEl && cy) {
+          renderPoolDrillInPlace(poolEl, pk, cy, state, { animate: false });
+        } else {
+          paint();
+        }
+        poolElement(pk)?.querySelector(`[data-drill-scale="${nextScale}"]`)?.focus();
+        return;
+      }
+      const bar = e.target.closest?.('[data-cy-key]');
       if (bar) openDrill(bar);
+      else inspect(e);
     });
 
     pane.addEventListener('keydown', (e) => {
@@ -1170,7 +1389,7 @@ export function createQuotaController({
         return;
       }
       if (e.key === 'Enter' || e.key === ' ') {
-        const bar = e.target && e.target.closest ? e.target.closest('.cbar[data-cy-key]') : null;
+        const bar = e.target.closest?.('[data-cy-key]');
         if (bar) {
           if (typeof e.preventDefault === 'function') e.preventDefault();
           openDrill(bar);
@@ -1178,44 +1397,32 @@ export function createQuotaController({
       }
     });
 
-    pane.addEventListener('mouseover', (e) => {
-      const poolEl = e.target && e.target.closest ? e.target.closest('.wcy-pool[data-pool]') : null;
-      if (!poolEl) return;
-      const pk = poolEl.getAttribute('data-pool') || '';
-      clearLeaveTimer(pk);
-
-      const sbar = e.target.closest ? e.target.closest('.sbar[data-seg-idx]') : null;
-      if (!sbar || !poolEl.classList.contains('is-drill')) return;
-      const st = drillState.get(pk);
-      const idx = Number(sbar.getAttribute('data-seg-idx'));
-      if (!st || !Number.isInteger(idx) || st.activeIdx === idx) return;
-
-      const hist = getHistoryData();
-      const list = hist && hist.weekly_cycles && Array.isArray(hist.weekly_cycles[pk]) ? hist.weekly_cycles[pk] : [];
-      const cy = list.find((c) => cycleKeyOf(c) === st.cycleKey);
-      const segs = cy && Array.isArray(cy.segments) ? cy.segments : [];
-      if (!segs[idx]) return;
-
-      st.activeIdx = idx;
-      poolEl.querySelectorAll('.sbar').forEach((b) => {
-        b.classList.toggle('is-active', Number(b.getAttribute('data-seg-idx')) === idx);
-      });
-      const foot = poolEl.querySelector('.seg-foot');
-      if (foot) {
-        foot.innerHTML = renderSegmentFootHtml(segs[idx], segs.length, getT(), getLang());
-      }
-    });
-
-    pane.addEventListener('mouseout', (e) => {
-      const poolEl = e.target && e.target.closest ? e.target.closest('.wcy-pool[data-pool]') : null;
-      if (!poolEl || !poolEl.classList.contains('is-drill')) return;
-      if (e.relatedTarget && typeof poolEl.contains === 'function' && poolEl.contains(e.relatedTarget)) return;
-      const pk = poolEl.getAttribute('data-pool') || '';
+    const inspect = (e) => {
+      const poolEl = e.target.closest?.('.wcy-pool');
+      const pk = poolEl?.dataset.pool;
       if (!pk) return;
-      clearLeaveTimer(pk);
-      const tid = setTimeout(() => closeDrill(pk), 320);
-      leaveTimers.set(pk, tid);
-    });
+      const bar = e.target.closest?.('.sbar');
+      if (!bar) return;
+      const chart = bar.closest('.cy-overview, .cy-drill');
+      if (!chart) return;
+      const idx = Number(bar.dataset.segIdx);
+      const entries = scaleEntries(pk);
+      const state = chart.classList.contains('cy-drill') ? drillState.get(pk) : null;
+      const barKey = bar.dataset.barKey || bar.dataset.cyKey;
+      const item = state
+        ? drillBars(entries.find((s) => cycleKeyOf(s) === state.cycleKey), state.drillScale)[idx]
+        : (barKey ? entries.find((s) => cycleKeyOf(s) === barKey) : entries[idx]);
+      if (!item) return;
+      if (state) state.activeIdx = idx;
+      chart.querySelector('.sbar.is-active')?.classList.remove('is-active');
+      bar.classList.add('is-active');
+      const foot = chart.querySelector('.seg-foot');
+      if (foot) {
+        foot.innerHTML = renderSegmentFootHtml(item, 0, getT(), getLang(), bar.classList.contains('is-capped'));
+      }
+    };
+    pane.addEventListener('mouseover', inspect);
+    pane.addEventListener('focusin', inspect);
   }
 
   const loader = makeLoader('/api/quota', QUOTA_STALE_MS, {
@@ -1268,6 +1475,8 @@ export function createQuotaController({
     loader,
     paint,
     tickCountdowns,
+    getCycleScale: () => cycleScale,
+    setCycleScale,
     getCyclePeriod: () => cyclePeriod,
     setCyclePeriod,
   };

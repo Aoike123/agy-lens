@@ -8,6 +8,7 @@ import {
 } from './i18n.js';
 import {
   CYCLE_PERIODS,
+  CYCLE_SCALES,
   esc,
   getJson as fetchJson,
   HISTORY_VIEWS,
@@ -684,6 +685,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (e.target.closest('[data-more-sessions]')) { history.moreSessions(); return; }
       if (e.target.closest('[data-more-list]')) { history.moreList(); return; }
 
+      const scale = e.target.closest('[data-qscale]');
+      if (scale) { quota.setCycleScale(scale.dataset.qscale, false); return; }
       const qp = e.target.closest('[data-qperiod]');
       if (qp) { quota.setCyclePeriod(qp.dataset.qperiod, false); return; }
 
@@ -692,7 +695,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     });
 
     panes.quota.addEventListener('keydown', (e) => {
-      if (e.target.closest && e.target.closest('.period-bar') && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      if (e.target.closest?.('[data-qscale]') && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        e.preventDefault();
+        const i = CYCLE_SCALES.indexOf(quota.getCycleScale()) + (e.key === 'ArrowRight' ? 1 : -1);
+        quota.setCycleScale(CYCLE_SCALES[(i + CYCLE_SCALES.length) % CYCLE_SCALES.length], true);
+      }
+      if (e.target.closest && e.target.closest('[data-qperiod]') && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         e.preventDefault();
         const i = CYCLE_PERIODS.indexOf(quota.getCyclePeriod()) + (e.key === 'ArrowRight' ? 1 : -1);
         quota.setCyclePeriod(CYCLE_PERIODS[(i + CYCLE_PERIODS.length) % CYCLE_PERIODS.length], true);

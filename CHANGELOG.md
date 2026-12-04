@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.9.0] - 2026-12-04
+
+### Added
+
+- **Multi-scale historical quota valuation (`Cycle` / `Day` / `Week`)** (`sidecars/agy-lens/lib/history.mjs`, `sidecars/agy-lens/web/{app,format,i18n,styles}.js`, `sidecars/agy-lens/web/views/quota.js`): added top-level `By cycle` / `By day` / `By week` scale switching (persisted in `ctx.cycleScale`), calendar-day and Monday–Sunday weekly `quota_scales` aggregations with interactive drill-down (clicking a day reveals that day's segments; clicking a week reveals its daily breakdown), and an in-cycle `Segment` / `Day` toggle inside weekly cycle drill-downs.
+
+### Fixed
+
+- **Quota segment valuation noise, false gap bars, and outlier distortion** (`sidecars/agy-lens/lib/quota.mjs`, `sidecars/agy-lens/lib/history.mjs`, `sidecars/agy-lens/web/views/quota.js`, `sidecars/agy-lens/web/styles.css`): rebuilt cycle observation normalization and segment coalescing to separate online idle time from true offline observation gaps (eliminating false hatched gap bars), absorb brief post-call quota lag spillovers before computing `external` usage, preserve exact cost conservation across cycle/segment/daily rollups, flag low-confidence tiny-delta segments (`low_confidence`) without triggering false burn-surge alerts, and cap extreme outliers with a robust P90/IQR-aware chart ceiling so normal segments stay readable.
+
 ## [2.8.8] - 2026-12-02
 
 ### Fixed

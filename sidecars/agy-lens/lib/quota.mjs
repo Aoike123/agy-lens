@@ -910,7 +910,7 @@ export const MAX_CYCLE_HORIZON_MS = 90 * 24 * 3600 * 1000;
 export const MAX_CONSECUTIVE_CYCLE_MS = 35 * 24 * 3600 * 1000;
 const RESET_MATCH_TOLERANCE_MS = 120 * 1000;
 const MAX_CYCLES_PER_POOL = 52;
-export const MAX_OBS_PER_CYCLE = 300;
+export const MAX_OBS_PER_CYCLE = 600;
 const CYCLE_START_SOURCES = new Set(['prev_reset', 'explicit', 'weekly_7d', 'unknown']);
 
 function normalizePeakUnsaturated(peak, resetMs) {
@@ -953,12 +953,17 @@ export function normalizeObservations(rawObs, resetMs) {
   }
   valid.sort((a, b) => a._ms - b._ms || a.used_fraction - b.used_fraction);
   const collapsed = [];
+  let plateauStart;
   for (const pt of valid) {
-    const prev = collapsed[collapsed.length - 1];
-    // Keep the earliest timestamp of each equal-remaining plateau so unreflected
-    // trailing calls cannot leak into a delta evaluation window.
-    if (prev && Math.abs(prev.remaining_fraction - pt.remaining_fraction) <= 1e-6) continue;
-    collapsed.push(pt);
+    if (plateauStart && Math.abs(plateauStart.remaining_fraction - pt.remaining_fraction) <= 1e-6) {
+      if (pt._ms > plateauStart._ms) {
+        if (collapsed.at(-1) === plateauStart) collapsed.push(pt);
+        else collapsed[collapsed.length - 1] = pt;
+      }
+    } else {
+      plateauStart = pt;
+      collapsed.push(pt);
+    }
   }
   if (collapsed.length <= MAX_OBS_PER_CYCLE) {
     return collapsed.map(({ observed_at, remaining_fraction, used_fraction }) => ({
@@ -966,10 +971,12 @@ export function normalizeObservations(rawObs, resetMs) {
     }));
   }
   const keep = new Set([0, collapsed.length - 1]);
+  keep.add(collapsed.indexOf(plateauStart));
   let minIdx = 0;
   let peakUnsatIdx = -1;
   let firstSatIdx = -1;
   const boundaryPairs = [];
+  const plateauEnds = [];
   for (let i = 0; i < collapsed.length; i += 1) {
     const pt = collapsed[i];
     if (pt.used_fraction < collapsed[minIdx].used_fraction) minIdx = i;
@@ -979,6 +986,9 @@ export function normalizeObservations(rawObs, resetMs) {
     if (pt.remaining_fraction <= 0 && firstSatIdx < 0) firstSatIdx = i;
     if (i > 0) {
       const prev = collapsed[i - 1];
+      if (i >= 2 && pt.used_fraction > prev.used_fraction && Math.abs(collapsed[i - 2].used_fraction - prev.used_fraction) <= 1e-6) {
+        plateauEnds.push(i - 1);
+      }
       const dt = pt._ms - prev._ms;
       const dUsed = Math.abs(pt.used_fraction - prev.used_fraction);
       if (dt >= 2 * 3600_000 || dUsed >= 0.02) {
@@ -989,7 +999,17 @@ export function normalizeObservations(rawObs, resetMs) {
   keep.add(minIdx);
   if (peakUnsatIdx >= 0) keep.add(peakUnsatIdx);
   if (firstSatIdx >= 0) keep.add(firstSatIdx);
-  const boundaryBudget = Math.floor(MAX_OBS_PER_CYCLE / 2);
+  // Favor the last online sample before a drop. Spread anchors across the
+  // cycle when even those alone exceed the storage budget.
+  const keepEvenly = (indices) => {
+    const missing = indices.filter((i) => !keep.has(i));
+    const slots = Math.min(missing.length, MAX_OBS_PER_CYCLE - keep.size);
+    for (let k = 0; k < slots; k++) keep.add(missing[Math.floor(k * missing.length / slots)]);
+  };
+  keepEvenly(plateauEnds);
+  keepEvenly(plateauEnds.map((end) => end - 1));
+  keepEvenly(plateauEnds.map((end) => end + 1));
+  const boundaryBudget = keep.size + Math.ceil((MAX_OBS_PER_CYCLE - keep.size) / 2);
   boundaryPairs.sort((a, b) => b.score - a.score);
   for (const bp of boundaryPairs) {
     if (keep.size >= boundaryBudget) break;
@@ -1276,6 +1296,7 @@ export function mergeQuotaObservation(ledger, quotaResult) {
       changed = true;
     }
 
+    const latestSampleMs = Date.parse(ex.observations?.at(-1)?.observed_at || ex.observed_at);
     const prevObsList = JSON.stringify(ex.observations || []);
     ex.observations = normalizeObservations([
       ...(ex.observations || []),
@@ -1285,10 +1306,9 @@ export function mergeQuotaObservation(ledger, quotaResult) {
       changed = true;
     }
 
-    const prevObsMs = Date.parse(ex.observed_at);
     if (!sat) {
-      if (effObsMs >= prevObsMs) {
-        const fracChanged = Math.abs(ex.remaining_fraction - rem) > 1e-8;
+      if (effObsMs >= latestSampleMs) {
+        const fracChanged = Math.abs(ex.remaining_fraction - rem) > 1e-6;
         const resetChanged = ex.reset_time !== resetIso;
         const existingEndMs = ex.ended_at ? Date.parse(ex.ended_at) : NaN;
         const reopenEarlyEnded = rem < 1 - 1e-6 && Number.isFinite(existingEndMs) && effObsMs > existingEndMs;
@@ -1305,6 +1325,8 @@ export function mergeQuotaObservation(ledger, quotaResult) {
             ex.ended_at = null;
             needRelink = true;
           }
+          // The latest poll extends telemetry coverage, but only a change in
+          // remaining quota advances the right edge of the valuation window.
           if (fracChanged) {
             ex.observed_at = effObsIso;
             ex.remaining_fraction = rem;
@@ -1320,7 +1342,7 @@ export function mergeQuotaObservation(ledger, quotaResult) {
           changed = true;
         }
       }
-    } else if (!ex.saturated) {
+    } else if (!ex.saturated && effObsMs >= latestSampleMs) {
       if (ex.reset_time !== resetIso) {
         ex.reset_time = resetIso;
         if (ex.cycle_start && ex.cycle_start_source !== 'unknown') {
@@ -1336,10 +1358,18 @@ export function mergeQuotaObservation(ledger, quotaResult) {
       if (plan) ex.plan = plan;
       if (tier) ex.tier = tier;
       changed = true;
-    } else if (effObsMs < prevObsMs) {
-      // Tighten saturation lock if an earlier zero-remaining observation arrives.
-      ex.observed_at = effObsIso;
-      changed = true;
+    }
+
+    // A late sample can reveal an earlier start or a transition inside what
+    // previously appeared to be one plateau. Reconcile its first endpoint.
+    if (effObsMs < latestSampleMs) {
+      const last = ex.observations.at(-1);
+      const prev = ex.observations.at(-2);
+      const first = prev && Math.abs(prev.remaining_fraction - last.remaining_fraction) <= 1e-6 ? prev : last;
+      if (first && Math.abs(first.remaining_fraction - ex.remaining_fraction) <= 1e-6 && first.observed_at !== ex.observed_at) {
+        ex.observed_at = first.observed_at;
+        changed = true;
+      }
     }
 
     if (needRelink) {

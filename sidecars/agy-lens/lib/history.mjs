@@ -13,7 +13,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { POOLS, catalogDisplay, loadModelCatalog, modelPool } from './catalog.mjs';
-import { calibratePoolWeights, calibratedCallCost, filterExternalSegments } from './calibration.mjs';
+import { normalizeObservations } from './quota.mjs';
+import { calibratePoolWeights, calibratedCallCost } from './calibration.mjs';
 import {
   Msg,
   cmpCode,
@@ -137,9 +138,18 @@ function stepEndSec(md, createdSec) {
   for (const fn of [7, 8, 32]) {
     const m = md.msg(fn);
     const s = m ? m.int(1) : 0;
-    if (s >= createdSec && s - createdSec <= MAX_STEP_SPAN_SEC) return s;
+    if (s >= createdSec && s - createdSec <= (fn === 7 ? MAX_STEP_SPAN_SEC : 15 * 60)) return s;
   }
   return createdSec;
+}
+
+function stepUsages(md, createdSec) {
+  const usages = [[md.msg(9, USAGE_ID_FIELDS), stepEndSec(md, createdSec)]];
+  for (const retry of md.msgs(28)) {
+    const ts = retry.msg(1)?.int(1);
+    usages.push([retry.msg(2, USAGE_ID_FIELDS), Number.isFinite(ts) && ts >= createdSec ? ts : createdSec]);
+  }
+  return usages;
 }
 
 /**
@@ -177,10 +187,7 @@ export function stepUsageEndTimestamps(stepRows) {
     const created = md.msg(1);
     const sec = created ? created.int(1) : 0;
     if (sec <= 0) continue;
-    const endSec = stepEndSec(md, sec);
-    const usages = [md.msg(9, USAGE_ID_FIELDS)];
-    for (const retry of md.msgs(28)) usages.push(retry.msg(2, USAGE_ID_FIELDS));
-    for (const u of usages) {
+    for (const [u, endSec] of stepUsages(md, sec)) {
       if (!u) continue;
       const id = usageId(u);
       if (id && !map.has(id)) map.set(id, endSec);
@@ -199,12 +206,9 @@ export function stepOnlyUsage(stepRows, seenIds, enumModels, fallbackModel, fall
   for (const row of stepRows) {
     if (!row || !row.metadata) continue;
     const md = new Msg(row.metadata, STEP_USAGE_MD_FIELDS);
-    const usages = [md.msg(9, USAGE_ID_FIELDS)];
-    for (const retry of md.msgs(28)) usages.push(retry.msg(2, USAGE_ID_FIELDS));
     const created = md.msg(1);
     const sec = created ? created.int(1) : 0;
-    const endSec = sec > 0 ? stepEndSec(md, sec) : 0;
-    for (const u of usages) {
+    for (const [u, endSec] of stepUsages(md, sec)) {
       if (!u) continue;
       const id = usageId(u);
       if (!id || seenIds.has(id)) continue;
@@ -594,9 +598,12 @@ function mergeArchive(previous, candidate) {
   if (!Array.isArray(previous?.calls)) return candidate;
   if (previous === candidate) return previous;
   const delta = rowCalls(candidate) - rowCalls(previous);
-  const betterUsage = delta > 0 || (delta === 0 && rowTokens(candidate) > rowTokens(previous));
-  const best = betterUsage ? candidate : previous;
-  const other = betterUsage ? previous : candidate;
+  const tokenDelta = delta === 0 ? rowTokens(candidate) - rowTokens(previous) : 0;
+  const betterUsage = delta > 0 || (delta === 0 && tokenDelta > 0);
+  const finer = delta === 0 && tokenDelta === 0
+    && candidate.bucket_sec === ARCHIVE_BUCKET_SEC && previous.bucket_sec !== ARCHIVE_BUCKET_SEC;
+  const best = betterUsage || finer ? candidate : previous;
+  const other = best === candidate ? previous : candidate;
   const additions = archiveMetadata.filter((k) => !best[k] && other[k]
     && (k !== 'project_name' || !best.project_id || best.project_id === other.project_id));
   if (!additions.length) return best;
@@ -630,6 +637,7 @@ export function readLegacyCache(filePath) {
       ...Object.fromEntries(archiveMetadata.filter((k) => typeof e[k] === 'string').map((k) => [k, e[k]])),
       ...(isRecord(e.enums) ? { enums: e.enums } : {}),
       ...(e.archived ? { archived: true } : {}),
+      ...(e.bucket_sec === ARCHIVE_BUCKET_SEC ? { bucket_sec: ARCHIVE_BUCKET_SEC } : {}),
     };
   }
   return out;
@@ -680,22 +688,32 @@ export const MIN_DELTA_COARSE_FRACTION = 0.05;
 
 const SNAPSHOT_FIELDS = [
   'weekly_value_usd', 'observed_cost_usd', 'cycle_cost_usd', 'observed_calls', 'cycle_calls',
+  'segments', 'segment_baseline_usd', 'daily_segments',
   'eval_used_fraction', 'external_used_fraction', 'used_fraction', 'cost_estimated', 'cost_partial',
 ];
 
-function applyCycleSnapshots(snapshots, pk, cycles, nowMs, pricingSource) {
+function applyCycleSnapshots(snapshots, pk, cycles, nowMs, pricingSource, save = false) {
   let dirty = false;
   for (const cy of cycles) {
     const resetMs = Date.parse(cy.reset_time);
     if (cy.is_current || !(cy.ended_at || (resetMs && nowMs - resetMs >= 3600_000))) continue;
     const snap = snapshots.pools[pk]?.[cy.reset_time];
-    if (snap && cy.observed_calls < (snap.observed_calls || 0)) {
-      for (const field of SNAPSHOT_FIELDS) cy[field] = snap[field];
+    if (save && cy.frozen) continue;
+    const lostCalls = snap && cy.observed_calls < (snap.observed_calls || 0);
+    if (!save && lostCalls && (snap.daily_segments || cy.cycle_calls < snap.cycle_calls)) {
+      for (const field of SNAPSHOT_FIELDS) if (Object.hasOwn(snap, field)) cy[field] = snap[field];
+      if (snap.daily_metrics) {
+        cy.daily_segments = cy.daily_segments.map((day, i) => ({ ...day, ...snap.daily_metrics[i] }));
+      }
       cy.frozen = true;
-    } else if (cy.weekly_value_usd > 0 && (
-      !snap || snap.pricing_source !== pricingSource || SNAPSHOT_FIELDS.some((field) => snap[field] !== cy[field])
-    )) {
+    } else if (save) {
       const values = Object.fromEntries(SNAPSHOT_FIELDS.map((field) => [field, cy[field]]));
+      values.daily_segments = cy.daily_segments.map(publicCalendarBar);
+      values.daily_metrics = cy.daily_segments.map(({ model_costs, concurrency_minutes, boundary_minutes }) => ({
+        model_costs, concurrency_minutes, boundary_minutes,
+      }));
+      if (snap?.pricing_source === pricingSource && Object.keys(values).every((field) =>
+        JSON.stringify(snap[field]) === JSON.stringify(values[field]))) continue;
       const pool = snapshots.pools[pk] ??= {};
       pool[cy.reset_time] = { ...values, frozen_at: new Date().toISOString(), pricing_source: pricingSource };
       dirty = true;
@@ -792,14 +810,8 @@ function mergeModelWinParts(dst, src) {
   }
 }
 
-function buildSettledDisplayRawSegments(segPoints, evalObsMs, saturated) {
-  if (!Array.isArray(segPoints) || segPoints.length < 2) return [];
-  const within = segPoints.filter((p) => p.ms <= evalObsMs + 1000 && p.rem > 0);
-  const src = within.length >= 2
-    ? within
-    : (saturated ? segPoints.filter((p) => p.ms <= evalObsMs + 1000) : within);
-  if (src.length < 2) return [];
-
+function buildSettledDisplayRawSegments(src) {
+  if (!Array.isArray(src) || src.length < 2) return [];
   const n = src.length;
   const sufMin = new Array(n);
   sufMin[n - 1] = src[n - 1].used;
@@ -809,9 +821,13 @@ function buildSettledDisplayRawSegments(segPoints, evalObsMs, saturated) {
   const settled = [];
   for (let i = 0; i < n; i += 1) {
     if (i > 0 && i < n - 1 && src[i].used > sufMin[i + 1] + 1e-6) continue;
-    if (settled.length && src[i].used <= settled[settled.length - 1].used + 1e-6) continue;
+    const prev = settled.at(-1);
+    if (prev && src[i].used <= prev.used + 1e-6) {
+      if (Math.abs(src[i].used - prev.used) <= 1e-6) prev.endMs = src[i].ms;
+      continue;
+    }
     const isValley = i === 0 || (i > 0 && src[i - 1].used > src[i].used + 1e-4);
-    settled.push({ ...src[i], isValley });
+    settled.push({ ...src[i], endMs: src[i].ms, isValley });
   }
   if (settled.length < 2) return [];
 
@@ -819,15 +835,23 @@ function buildSettledDisplayRawSegments(segPoints, evalObsMs, saturated) {
   for (let i = 1; i < settled.length; i += 1) {
     const a = settled[i - 1];
     const b = settled[i];
-    if (b.ms <= a.ms || b.used <= a.used) continue;
+    if (b.ms < a.ms || b.used <= a.used) continue;
     const delta = roundN(b.used - a.used, 8);
     if (delta <= 0) continue;
     let rawObsCount = 0;
-    for (const pt of segPoints) {
-      if (pt.ms > a.ms && pt.ms < b.ms) rawObsCount += 1;
+    for (const pt of src) {
+      if (pt.ms > a.endMs && pt.ms < b.ms) rawObsCount += 1;
     }
+    const blindGapMs = Math.max(0, b.ms - a.endMs);
     rawSegs.push({
       startSec: a.ms / 1000,
+      activeStartSec: a.endMs / 1000,
+      blindGapMs,
+      isGap: blindGapMs >= GAP_MIN_DURATION_MS && rawObsCount === 0 && delta >= 0.005,
+      inEvalWindow: true,
+      fine: isFineFraction(a.rem) || isFineFraction(b.rem),
+      costByModel: new Map(),
+      records: [],
       endSec: b.ms / 1000,
       startInclusive: a.used <= 0,
       delta,
@@ -847,7 +871,41 @@ function buildSettledDisplayRawSegments(segPoints, evalObsMs, saturated) {
   return rawSegs;
 }
 
-function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost) {
+// Assign settlement lag before calibration so the fit, cycle denominator and
+// display all see the same local/external boundaries.
+function settleSegmentCalls(cy) {
+  const raw = cy._dispRawSegs;
+  for (const seg of raw) {
+    seg.startSec = seg.records.reduce((start, r) => Math.min(start, r.qts), seg.activeStartSec);
+    seg.durationMs = (seg.endSec - seg.startSec) * 1000;
+    seg.isExternal = !seg.calls && seg.delta >= 0.005;
+  }
+  const spill = new Map();
+  for (const [i, seg] of raw.entries()) {
+    if (!seg.isExternal) continue;
+    const prev = raw[i - 1];
+    const next = raw[i + 1];
+    let local;
+    const preceding = spill.get(prev) || prev;
+    if (preceding?.lastLegacySec <= seg.startSec && seg.endSec - preceding.lastLegacySec <= 15 * 60) {
+      local = preceding;
+    } else if (seg.durationMs <= 20 * 60_000) {
+      if (prev?.calls && seg.startSec - prev.endSec <= 20 * 60) local = prev;
+      else if (next?.calls && next.startSec - seg.endSec <= 20 * 60) local = next;
+    }
+    if (local) spill.set(seg, local);
+  }
+  for (const [seg, local] of spill) {
+    local.startSec = Math.min(local.startSec, seg.startSec);
+    local.endSec = Math.max(local.endSec, seg.endSec);
+    local.durationMs = (local.endSec - local.startSec) * 1000;
+    local.delta = roundN(local.delta + seg.delta, 8);
+    if (local.endSec === seg.endSec) local.endIsValley = seg.endIsValley;
+  }
+  cy._segments = cy._dispRawSegs = raw.filter((s) => !spill.has(s));
+}
+
+function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal) {
   const newAcc = (raw) => {
     const modelUsd = new Map();
     if (raw.modelUsd) {
@@ -872,6 +930,7 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost) {
       isExternal: Boolean(raw.isExternal),
       isGap: Boolean(raw.isGap),
       oneSample: Boolean(raw.oneSample),
+      records: [...(raw.records || [])],
       modelUsd,
       minConvs,
       winCost: raw.winCost ? { ...raw.winCost } : emptyWinCost(),
@@ -887,6 +946,8 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost) {
     acc.calls += raw.calls || 0;
     acc.costUsd += raw.costUsd || 0;
     if (raw.costPartial) acc.costPartial = true;
+    if (raw.isGap) acc.isGap = true;
+    for (const record of raw.records || []) acc.records.push(record);
     if (raw.modelUsd) {
       for (const [m, v] of raw.modelUsd) acc.modelUsd.set(m, (acc.modelUsd.get(m) || 0) + v);
     }
@@ -916,6 +977,8 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost) {
         startSec: cy._evalStartSec,
         endSec: cy._evalObsSec,
         delta: effectiveUsed,
+        records: cy._evalRecords,
+        modelWinParts: cy._obsModelWinParts,
         durationMs: Math.max(0, (cy._evalObsSec - cy._evalStartSec) * 1000),
         calls: cy.observed_calls,
         costUsd: effectiveCost,
@@ -931,20 +994,22 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost) {
     const rawList = cy._dispRawSegs;
     const totalRawDelta = rawList.reduce((s, x) => s + x.delta, 0);
     const minDelta = Math.max(DISP_MIN_DELTA, Math.min(DISP_MAX_TARGET_DELTA, roundN((totalRawDelta || cy.used_fraction) / 10, 4)));
-    const isSpecialRaw = (r) => (r.calls === 0 && r.delta >= 0.005)
-      || (r.durationMs >= GAP_MIN_DURATION_MS && r.rawObsCount === 0 && r.delta >= 0.005);
+    const isSpecialRaw = (r) => r.isExternal || (r.isGap && r.delta >= DISP_LOW_CONF_DELTA);
     let cur = null;
+    const flush = () => {
+      if (!cur) return;
+      const prev = merged.at(-1);
+      if (prev && !prev.isExternal && cur.delta < DISP_LOW_CONF_DELTA) mergeInto(prev, cur);
+      else merged.push(cur);
+      cur = null;
+    };
 
     for (let idx = 0; idx < rawList.length; idx += 1) {
       const raw = rawList[idx];
-      const isExt = raw.calls === 0 && raw.delta >= 0.005;
-      const isGap = !isExt && raw.durationMs >= GAP_MIN_DURATION_MS && raw.rawObsCount === 0 && raw.delta >= 0.005;
-      if (isExt || isGap) {
-        if (cur) {
-          merged.push(cur);
-          cur = null;
-        }
-        merged.push(newAcc({ ...raw, isExternal: isExt, isGap }));
+      if (isSpecialRaw(raw)) {
+        flush();
+        if (raw.isExternal && merged.at(-1)?.isExternal) mergeInto(merged.at(-1), raw);
+        else merged.push(newAcc(raw));
         continue;
       }
       if (!cur) cur = newAcc(raw);
@@ -972,94 +1037,252 @@ function finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost) {
         }
       }
     }
-    if (cur) {
-      const prev = merged[merged.length - 1];
-      if (prev && !prev.isExternal && !prev.isGap && cur.delta < DISP_LOW_CONF_DELTA) {
-        mergeInto(prev, cur);
-      } else {
-        merged.push(cur);
-      }
-    }
+    flush();
   }
 
   const mergedMeta = [];
   const segments = merged.map((seg) => {
-    const counts = [...seg.minConvs.values()].map((s) => s.size).sort((a, b) => a - b);
-    const peakConc = counts.length ? counts[counts.length - 1] : 0;
-    const p90Conc = counts.length ? counts[Math.floor((counts.length - 1) * 0.9)] : 0;
-    let topModel = null;
-    let topModelUsd = 0;
-    for (const [m, v] of seg.modelUsd) {
-      if (v > topModelUsd) {
-        topModelUsd = v;
-        topModel = m;
-      }
+    let calibratedCost = seg.costUsd;
+    if (cal.calibrated) {
+      calibratedCost = 0;
+      for (const [model, wins] of seg.modelWinParts) calibratedCost += calibratedCallCost(cal, model, ...wins.all.slice(0, 3));
     }
-    const impliedWeeklyUsd = !seg.isExternal && seg.delta >= 0.003 && seg.costUsd > 0
-      ? roundN(seg.costUsd / seg.delta, 2)
-      : null;
-    const usdPerPct = impliedWeeklyUsd !== null ? roundN(impliedWeeklyUsd / 100, 2) : null;
-    const lowConfidence = !seg.isExternal && seg.delta < DISP_LOW_CONF_DELTA;
+    const bar = {
+      start_at: new Date(seg.startSec * 1000).toISOString(),
+      end_at: new Date(seg.endSec * 1000).toISOString(),
+      used_delta: seg.delta,
+      cost_usd: seg.costUsd,
+      calibrated_cost_usd: calibratedCost,
+      external_delta: seg.isExternal ? seg.delta : 0,
+      calls: seg.calls,
+      cost_partial: seg.costPartial,
+      is_gap: seg.isGap,
+      one_sample: seg.oneSample,
+    };
+    calendarValue(bar, null);
+    calendarMetrics(bar, Object.fromEntries(seg.modelUsd), histogramOf(seg.minConvs));
     mergedMeta.push({
+      records: seg.records,
+      minConvs: seg.minConvs,
       startSec: seg.startSec,
       endSec: seg.endSec,
       delta: seg.delta,
       costUsd: seg.costUsd,
       isExternal: seg.isExternal,
       isGap: seg.isGap,
-      lowConfidence,
+      lowConfidence: bar.low_confidence,
       winCost: seg.winCost,
       convModelParts: seg.convModelParts,
       modelWinParts: seg.modelWinParts,
     });
-    return {
-      start_at: new Date(seg.startSec * 1000).toISOString(),
-      end_at: new Date(seg.endSec * 1000).toISOString(),
-      used_delta: seg.delta,
-      cost_usd: roundN(seg.costUsd, 2),
-      calls: seg.calls,
-      cost_partial: seg.costPartial,
-      implied_weekly_usd: impliedWeeklyUsd,
-      usd_per_pct: usdPerPct,
-      burn_ratio: null,
-      kind: seg.isExternal ? 'external' : (impliedWeeklyUsd === null ? 'unvalued' : 'normal'),
-      is_gap: seg.isGap,
-      one_sample: seg.oneSample,
-      low_confidence: lowConfidence,
-      peak_concurrency: peakConc,
-      p90_concurrency: p90Conc,
-      top_model: topModel,
-      top_model_pct: seg.costUsd > 0 && topModelUsd > 0 ? roundN((topModelUsd / seg.costUsd) * 100, 1) : 0,
-    };
+    return bar;
   });
   return { segments, mergedMeta };
 }
 
-function normalizeCycleObsPoints(rawObs, resetMs, fallbackObs) {
-  const src = Array.isArray(rawObs) && rawObs.length ? rawObs : [fallbackObs];
-  const valid = [];
-  for (const item of src) {
-    if (!item || typeof item !== 'object') continue;
-    const ms = Date.parse(item.observed_at);
-    if (!Number.isFinite(ms)) continue;
-    const effMs = Math.min(ms, resetMs);
-    let rem = Number(item.remaining_fraction);
-    if (!Number.isFinite(rem)) {
-      const u = Number(item.used_fraction);
-      if (!Number.isFinite(u)) continue;
-      rem = 1 - u;
+function rateBar(bar, baseline) {
+  const value = bar.implied_weekly_usd;
+  bar.burn_ratio = value > 0 && baseline > 0 ? roundN(baseline / value, 2) : null;
+  if (bar.burn_ratio === null || bar.kind === 'external') return;
+  bar.kind = bar.low_confidence ? 'normal' : bar.burn_ratio >= 1.4 ? 'surge' : bar.burn_ratio <= 0.72 ? 'slow' : 'normal';
+}
+
+function calendarDay(d, offset = 0) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset);
+}
+
+// Use local calendar midnights, including 23/25-hour days. A call settling
+// exactly at midnight belongs to the new day, even at a segment's right edge.
+function dayIntervals(start, end, visit) {
+  for (let d = calendarDay(new Date(start)); d <= end;) {
+    const next = calendarDay(d, 1);
+    if (+d < end || start === end) visit(localDateKey(d), Math.max(+d, start), Math.min(+next, end));
+    d = next;
+  }
+}
+
+function calendarMetrics(bar, models, histogram) {
+  let maxCost = 0;
+  bar.top_model = null;
+  for (const [model, cost] of Object.entries(models)) {
+    if (cost > maxCost) {
+      bar.top_model = model;
+      maxCost = cost;
     }
-    rem = Math.min(1, Math.max(0, rem));
-    valid.push({ ms: effMs, rem, used: roundN(1 - rem, 8) });
   }
-  valid.sort((a, b) => a.ms - b.ms || a.used - b.used);
-  const out = [];
-  for (const pt of valid) {
-    const prev = out[out.length - 1];
-    if (prev && Math.abs(prev.rem - pt.rem) <= 1e-6) continue;
-    out.push(pt);
+  bar.top_model_pct = bar.cost_usd > 0 ? roundN(100 * maxCost / bar.cost_usd, 1) : 0;
+  const levels = Object.keys(histogram).filter((n) => histogram[n] > 0).map(Number).sort((a, b) => a - b);
+  const minutes = Object.values(histogram).reduce((sum, n) => sum + n, 0);
+  let rank = Math.floor((minutes - 1) * 0.9);
+  bar.peak_concurrency = levels.at(-1) || 0;
+  bar.p90_concurrency = levels.find((level) => (rank -= histogram[level]) < 0) || 0;
+}
+
+function calendarValue(bar, base) {
+  const local = bar.used_delta - bar.external_delta;
+  bar.implied_weekly_usd = local > 1e-8 && bar.calibrated_cost_usd > 0
+    ? roundN(bar.calibrated_cost_usd / local, 2) : null;
+  bar.usd_per_pct = bar.implied_weekly_usd === null ? null : roundN(bar.implied_weekly_usd / 100, 2);
+  bar.low_confidence = local > 1e-8 && (local < DISP_LOW_CONF_DELTA || bar.cost_partial);
+  bar.kind = bar.implied_weekly_usd !== null ? 'normal'
+    : bar.calls || local > 1e-8 ? 'unvalued' : bar.external_delta > 0 ? 'external' : 'idle';
+  rateBar(bar, base);
+}
+
+function calendarSummary(children, start, end, base) {
+  const bar = {
+    start_at: new Date(start).toISOString(), end_at: new Date(end).toISOString(),
+    used_delta: 0, external_delta: 0, cost_usd: 0, calibrated_cost_usd: 0,
+    calls: 0, cost_partial: false, is_gap: false,
+  };
+  for (const child of children) {
+    for (const k of ['used_delta', 'external_delta', 'cost_usd', 'calibrated_cost_usd', 'calls']) bar[k] += child[k];
+    bar.cost_partial ||= child.cost_partial;
+    bar.is_gap ||= child.is_gap;
   }
-  return out;
+  calendarValue(bar, base);
+  return bar;
+}
+
+function histogramOf(minutes) {
+  const counts = {};
+  for (const members of minutes.values()) counts[members.size] = (counts[members.size] || 0) + 1;
+  return counts;
+}
+
+function cycleCalendarDays(cy, metadata, now, cal) {
+  const days = new Map();
+  const base = cy.segment_baseline_usd;
+  function touch(date, start, end) {
+    if (!days.has(date)) days.set(date, { start, end, segments: [], models: Object.create(null), minutes: new Map() });
+    const day = days.get(date);
+    day.start = Math.min(day.start, start);
+    day.end = Math.max(day.end, end);
+    return day;
+  }
+  const start = Date.parse(cy.cycle_start || cy.first_seen_at);
+  const end = Math.min(+now, Date.parse(cy.ended_at || cy.reset_time));
+  if (end >= start) dayIntervals(start, end, touch);
+
+  for (const [i, seg] of cy.segments.entries()) {
+    const meta = metadata[i];
+    const a = Date.parse(seg.start_at);
+    const b = Date.parse(seg.end_at);
+    const pieces = new Map();
+    function piece(date, from, to) {
+      if (!pieces.has(date)) pieces.set(date, {
+        from, to, calls: 0, cost: 0, calibrated: 0, partial: false,
+        models: Object.create(null), minutes: new Map(),
+      });
+      return pieces.get(date);
+    }
+    dayIntervals(a, b, piece);
+    for (const { qts, model, parts, cost, n } of meta.records) {
+      const date = localDateKey(new Date(qts * 1000));
+      const p = piece(date, qts * 1000, qts * 1000);
+      p.calls += n;
+      p.partial ||= cost === null;
+      if (parts) {
+        p.cost += cost;
+        p.calibrated += cal.calibrated ? calibratedCallCost(cal, model, ...parts) : cost;
+        p.models[model] = (p.models[model] || 0) + cost;
+      }
+      const minute = Math.floor(qts / 60);
+      p.minutes.set(minute, meta.minConvs.get(minute));
+    }
+    for (const [date, p] of pieces) {
+      const day = touch(date, p.from, p.to);
+      const share = seg.cost_usd > 0 ? p.cost / seg.cost_usd : seg.calls ? p.calls / seg.calls
+        : b > a ? (p.to - p.from) / (b - a) : 1;
+      if (!share && !p.calls) continue;
+      const part = {
+        start_at: new Date(p.from).toISOString(), end_at: new Date(p.to).toISOString(),
+        used_delta: seg.used_delta * share, external_delta: seg.external_delta * share,
+        cost_usd: p.cost, calibrated_cost_usd: p.calibrated, calls: p.calls,
+        cost_partial: p.partial, is_gap: seg.is_gap, one_sample: seg.one_sample,
+      };
+      calendarValue(part, base);
+      calendarMetrics(part, p.models, histogramOf(p.minutes));
+      day.segments.push(part);
+      for (const [m, v] of Object.entries(p.models)) day.models[m] = (day.models[m] || 0) + v;
+      for (const [minute, members] of p.minutes) {
+        if (!day.minutes.has(minute)) day.minutes.set(minute, new Set());
+        for (const id of members) day.minutes.get(minute).add(id);
+      }
+    }
+  }
+  return [...days].sort(([a], [b]) => cmpCode(a, b)).map(([date, d]) => {
+    const bar = calendarSummary(d.segments, d.start, d.end, base);
+    const concurrency = histogramOf(d.minutes);
+    const minutes = [...d.minutes.keys()].sort((a, b) => a - b);
+    const edges = {};
+    if (minutes.length) {
+      for (const minute of [minutes[0], minutes.at(-1)]) edges[minute] = [...d.minutes.get(minute)];
+    }
+    calendarMetrics(bar, d.models, concurrency);
+    // Two cycles can share a minute at reset. Only their boundary minutes
+    // need conversation IDs to combine the concurrency histograms exactly.
+    return { date, ...bar, segments: d.segments, model_costs: d.models, concurrency_minutes: concurrency, boundary_minutes: edges };
+  });
+}
+
+function calendarRollup(children, base) {
+  const bar = calendarSummary(children, children[0].start_at, children.at(-1).end_at, base);
+  const models = Object.create(null);
+  const histogram = {};
+  const boundaries = new Map();
+  for (const child of children) {
+    for (const [m, v] of Object.entries(child.model_costs || {})) models[m] = (models[m] || 0) + v;
+    for (const [k, n] of Object.entries(child.concurrency_minutes || {})) histogram[k] = (histogram[k] || 0) + n;
+    for (const [minute, ids] of Object.entries(child.boundary_minutes || {})) {
+      const previous = boundaries.get(minute);
+      if (!previous) boundaries.set(minute, new Set(ids));
+      else {
+        histogram[previous.size]--;
+        histogram[ids.length]--;
+        for (const id of ids) previous.add(id);
+        histogram[previous.size] = (histogram[previous.size] || 0) + 1;
+      }
+    }
+  }
+  calendarMetrics(bar, models, histogram);
+  return { ...bar, model_costs: models, concurrency_minutes: histogram };
+}
+
+function publicCalendarBar({ model_costs, concurrency_minutes, boundary_minutes, ...bar }) {
+  return bar;
+}
+
+function poolCalendar(cycles, baseline) {
+  const byDay = new Map();
+  const byWeek = new Map();
+  for (const cy of [...cycles].reverse()) {
+    for (const day of cy.daily_segments) {
+      if (!byDay.has(day.date)) byDay.set(day.date, []);
+      byDay.get(day.date).push(day);
+    }
+  }
+  const daily = [];
+  for (const date of [...byDay.keys()].sort()) {
+    const children = byDay.get(date).sort((a, b) => cmpCode(a.start_at, b.start_at));
+    const day = { date, ...calendarRollup(children, baseline), segments: children.flatMap((d) => d.segments) };
+    daily.push(day);
+    const d = new Date(localDayStartSec(date) * 1000);
+    const monday = localDateKey(calendarDay(d, -((d.getDay() + 6) % 7)));
+    if (!byWeek.has(monday)) byWeek.set(monday, []);
+    byWeek.get(monday).push(day);
+  }
+  const weekly = [...byWeek].map(([week_start, days]) => ({
+    week_start, week_end: localDateKey(calendarDay(new Date(localDayStartSec(week_start) * 1000), 6)),
+    ...publicCalendarBar(calendarRollup(days, baseline)), days: days.map(publicCalendarBar),
+  }));
+  return { baseline_usd: baseline, daily: daily.map(publicCalendarBar), weekly };
+}
+
+function normalizeCycleObsPoints(rawObs, resetMs, fallbackObs) {
+  return normalizeObservations(rawObs?.length ? rawObs : [fallbackObs], resetMs).map((p) => ({
+    ms: Date.parse(p.observed_at), rem: p.remaining_fraction, used: p.used_fraction,
+  }));
 }
 
 function pickBestDeltaPair(obsPoints, saturated) {
@@ -1204,36 +1427,11 @@ export function prepareQuotaCycles(quotaCycles) {
         }
       }
 
-      const segPoints = hasCycleStart && (!baseObsPoints.length || baseObsPoints[0].ms > cycleStartMs)
-        ? [{ ms: cycleStartMs, rem: 1, used: 0 }, ...baseObsPoints]
-        : baseObsPoints;
-      const segments = [];
-      if (segPoints.length >= 2) {
-        let anchor = segPoints[0];
-        for (let k = 1; k < segPoints.length; k += 1) {
-          const b = segPoints[k];
-          if (b.ms <= anchor.ms || b.rem <= 0 || b.used <= anchor.used) continue;
-          const delta = roundN(b.used - anchor.used, 8);
-          const isLast = k === segPoints.length - 1;
-          if (delta < 0.005 && !isLast) continue;
-          if (delta <= 0) continue;
-          segments.push({
-            startSec: anchor.ms / 1000,
-            endSec: b.ms / 1000,
-            startInclusive: anchor.used <= 0,
-            delta,
-            fine: isFineFraction(anchor.rem) || isFineFraction(b.rem),
-            inEvalWindow: anchor.ms >= evalStartMs - 1000 && b.ms <= evalObsMs + 1000,
-            calls: 0,
-            costUsd: 0,
-            costPartial: false,
-            costByModel: new Map(),
-          });
-          anchor = b;
-        }
+      const segPoints = baseObsPoints.filter((p) => p.ms >= evalStartMs && p.ms <= evalObsMs);
+      if (hasCycleStart && (!segPoints.length || segPoints[0].ms > cycleStartMs || segPoints[0].used > 0)) {
+        segPoints.unshift({ ms: cycleStartMs, rem: 1, used: 0 });
       }
-
-      const dispRawSegs = buildSettledDisplayRawSegments(segPoints, evalObsMs, sat);
+      const dispRawSegs = buildSettledDisplayRawSegments(segPoints);
 
       out.push({
         cycle_start: cycleStartIso,
@@ -1264,7 +1462,8 @@ export function prepareQuotaCycles(quotaCycles) {
         _minUsedFraction: minUsedFraction,
         _evalCostByModel: new Map(),
         _evalConvs: new Map(),
-        _segments: segments,
+        _evalRecords: [],
+        _segments: dispRawSegs,
         _dispRawSegs: dispRawSegs,
         _winCost: emptyWinCost(),
         _winObsCost: emptyWinCost(),
@@ -1322,12 +1521,12 @@ export function prepareQuotaCycles(quotaCycles) {
   return map;
 }
 
-export const ARCHIVE_BUCKET_SEC = 900;
+export const ARCHIVE_BUCKET_SEC = 60;
 export const ARCHIVE_LONG_THRESHOLD = LONG_CONTEXT_THRESHOLD;
 
 /**
  * Antigravity keeps only its newest conversations on disk. When a database
- * disappears its calls are kept here, merged into 15-minute buckets per model
+ * disappears its calls are kept here, merged into one-minute settlement buckets per model
  * (rows: [ts, model, input, output, cache_read, thinking, calls, long_context]).
  * Long-context calls get their own bucket so tiered prices stay exact.
  */
@@ -1339,7 +1538,8 @@ export function archiveEntry(entry) {
     const [ts, model, inp, out, cache, think] = row;
     const n = row.length >= 8 ? row[6] : 1;
     const long = row.length >= 8 ? (row[7] ? 1 : 0) : (inp + cache > ARCHIVE_LONG_THRESHOLD ? 1 : 0);
-    const bts = Math.floor(ts / ARCHIVE_BUCKET_SEC) * ARCHIVE_BUCKET_SEC;
+    const qts = row.length === 7 && Number.isFinite(row[6]) && row[6] >= ts ? row[6] : ts;
+    const bts = Math.floor(qts / ARCHIVE_BUCKET_SEC) * ARCHIVE_BUCKET_SEC;
     const k = `${bts}\u0000${model}\u0000${long}`;
     const b = buckets.get(k);
     if (b) {
@@ -1349,6 +1549,7 @@ export function archiveEntry(entry) {
     }
   }
   const out = { ...entry, calls: Array.from(buckets.values()), archived: true };
+  if (!entry.calls.some((row) => row?.length >= 8)) out.bucket_sec = ARCHIVE_BUCKET_SEC;
   delete out.fp;
   delete out.stale;
   return out;
@@ -1616,14 +1817,14 @@ export async function scan(roots, {
       const cached = Object.prototype.hasOwnProperty.call(oldCache, key) ? oldCache[key] : null;
       const usable = cached && typeof cached === 'object' && Array.isArray(cached.calls) && !cached.archived;
       let entry;
-      if (usable && !cached.stale && sameFp(cached.fp, fp)) {
+      if (usable && cached.settlement_times && !cached.stale && sameFp(cached.fp, fp)) {
         st.hits += 1;
         entry = cached;
       } else {
         st.misses += 1;
         try {
           const parsed = await parseDb(db.path);
-          entry = { fp, label, ...parsed };
+          entry = { fp, label, ...parsed, settlement_times: true };
         } catch {
           errors += 1;
           // Keep the last good result (e.g. database briefly locked) instead of dropping its usage.
@@ -1902,9 +2103,10 @@ export async function scan(roots, {
         poolCache.set(model, pool);
       }
 
+      const settlementDay = qts === ts ? dk : localDateKey(new Date(qts * 1000));
       const matchedWins = [];
       for (const [w, start] of windows) {
-        if (dk >= start && (w === 'all' || dk <= todayKey)) matchedWins.push(w);
+        if (settlementDay >= start && (w === 'all' || settlementDay <= todayKey)) matchedWins.push(w);
       }
 
       const inD7 = dk >= d7Key && dk <= todayKey;
@@ -1948,10 +2150,11 @@ export async function scan(roots, {
             }
             let creditedInCycle = false;
             const afterEvalStart = cy._evalStartInclusive ? qts >= cy._evalStartSec : qts > cy._evalStartSec;
-            if (cy.eval_used_fraction > 0 && afterEvalStart && qts <= cy._evalObsSec + 5) {
+            if (cy.eval_used_fraction > 0 && afterEvalStart && qts <= cy._evalObsSec) {
               cy.observed_calls += n;
               if (!cy._dispRawSegs.length) {
                 creditedInCycle = true;
+                cy._evalRecords.push({ qts, model, parts, cost, n });
                 const mk = Math.floor(qts / 60);
                 let cset = cy._evalConvs.get(mk);
                 if (!cset) {
@@ -1984,14 +2187,21 @@ export async function scan(roots, {
             if (cy._dispRawSegs.length) {
               for (let si = 0; si < cy._dispRawSegs.length; si += 1) {
                 const seg = cy._dispRawSegs[si];
-                const isLastSeg = si === cy._dispRawSegs.length - 1;
                 const afterSegStart = seg.startInclusive ? qts >= seg.startSec : qts > seg.startSec;
-                const beforeSegEnd = isLastSeg ? qts <= seg.endSec + 5 : qts <= seg.endSec;
+                const beforeSegEnd = qts <= seg.endSec;
                 if (afterSegStart && beforeSegEnd) {
                   creditedInCycle = true;
                   seg.calls += n;
+                  seg.records.push({ qts, model, parts, cost, n });
+                  if (row.length >= 8 && entry.bucket_sec !== ARCHIVE_BUCKET_SEC) seg.lastLegacySec = Math.max(seg.lastLegacySec || 0, qts);
                   if (parts !== null) {
                     seg.costUsd += cost;
+                    const sm = seg.costByModel.get(model) || { in: 0, out: 0, cache: 0, total: 0 };
+                    sm.in += parts[0];
+                    sm.out += parts[1];
+                    sm.cache += parts[2];
+                    sm.total += cost;
+                    seg.costByModel.set(model, sm);
                     for (const w of matchedWins) seg.winCost[w] += cost;
                     seg.modelUsd.set(model, (seg.modelUsd.get(model) || 0) + cost);
                     if (cost > 0) {
@@ -2016,7 +2226,7 @@ export async function scan(roots, {
               const lastCoveredSec = cy._dispRawSegs.length
                 ? cy._dispRawSegs[cy._dispRawSegs.length - 1].endSec
                 : cy._evalObsSec;
-              if ((!cy._dispRawSegs.length && !(cy.eval_used_fraction > 0)) || qts > lastCoveredSec || qts > cy._evalObsSec + 5) {
+              if ((!cy._dispRawSegs.length && !(cy.eval_used_fraction > 0)) || qts > lastCoveredSec || qts > cy._evalObsSec) {
                 for (const w of matchedWins) cy._winTailCost[w] += cost;
                 addConvModelTuple(cy._tailConvModelParts, conv.id, model, parts, cost);
                 addModelWinTuple(cy._tailModelWinParts, model, matchedWins, parts, cost);
@@ -2024,32 +2234,6 @@ export async function scan(roots, {
                 for (const w of matchedWins) cy._winPreCost[w] += cost;
                 addConvModelTuple(cy._preConvModelParts, conv.id, model, parts, cost);
                 addModelWinTuple(cy._preModelWinParts, model, matchedWins, parts, cost);
-              }
-            }
-            if (cy._segments.length) {
-              for (let si = 0; si < cy._segments.length; si += 1) {
-                const seg = cy._segments[si];
-                const isLastSeg = si === cy._segments.length - 1;
-                const afterSegStart = seg.startInclusive ? qts >= seg.startSec : qts > seg.startSec;
-                const beforeSegEnd = isLastSeg ? qts <= seg.endSec + 5 : qts <= seg.endSec;
-                if (afterSegStart && beforeSegEnd) {
-                  seg.calls += n;
-                  if (parts !== null) {
-                    seg.costUsd += cost;
-                    let sm = seg.costByModel.get(model);
-                    if (!sm) {
-                      sm = { in: 0, out: 0, cache: 0, total: 0 };
-                      seg.costByModel.set(model, sm);
-                    }
-                    sm.in += parts[0];
-                    sm.out += parts[1];
-                    sm.cache += parts[2];
-                    sm.total += cost;
-                  } else {
-                    seg.costPartial = true;
-                  }
-                  break;
-                }
               }
             }
           }
@@ -2209,6 +2393,7 @@ export async function scan(roots, {
   });
 
   const weeklyCyclesOut = { gemini: [], claude_gpt: [], other: [] };
+  const quotaScales = Object.fromEntries(Object.keys(weeklyCyclesOut).map((pk) => [pk, { baseline_usd: null, daily: [], weekly: [] }]));
   const weeklyValueOut = { gemini: null, claude_gpt: null, other: null };
   const quotaCalibrationOut = {};
   const periodQuotaOut = { today: {}, d7: {}, d30: {}, all: {} };
@@ -2273,6 +2458,7 @@ export async function scan(roots, {
   };
 
   for (const [pk, list] of cycleAccum.entries()) {
+    for (const cy of list) settleSegmentCalls(cy);
     const poolSegments = [];
     for (let i = 0; i < Math.min(6, list.length); i += 1) {
       poolSegments.push(...list[i]._segments);
@@ -2303,36 +2489,10 @@ export async function scan(roots, {
 
     const segResults = [];
     const outList = list.map((cy, idx) => {
-      const evalSegs = cy._segments.filter((s) => s.inEvalWindow);
-      const { clean: evalClean, externalDelta: cyExtDelta } = filterExternalSegments(evalSegs);
-      let effectiveUsed = cy.eval_used_fraction;
-      let effectiveCost = cy.observed_cost_usd;
-      let evalMap = cy._evalCostByModel;
-      if (cyExtDelta > 0) {
-        if (cy.valuation_method === 'delta') {
-          effectiveUsed = roundN(evalClean.reduce((acc, s) => acc + s.delta, 0), 8);
-          effectiveCost = evalClean.reduce((acc, s) => acc + s.costUsd, 0);
-          evalMap = new Map();
-          for (const s of evalClean) {
-            for (const [m, mv] of s.costByModel) {
-              let em = evalMap.get(m);
-              if (!em) {
-                em = { in: 0, out: 0, cache: 0, total: 0 };
-                evalMap.set(m, em);
-              }
-              em.in += mv.in;
-              em.out += mv.out;
-              em.cache += mv.cache;
-              em.total += mv.total;
-            }
-          }
-        } else if (effectiveUsed > cyExtDelta) {
-          effectiveUsed = roundN(effectiveUsed - cyExtDelta, 8);
-        } else {
-          effectiveUsed = 0;
-        }
-      }
-
+      const cyExtDelta = cy._segments.reduce((sum, s) => sum + (s.isExternal ? s.delta : 0), 0);
+      const effectiveUsed = Math.max(0, roundN(cy.eval_used_fraction - cyExtDelta, 8));
+      const effectiveCost = cy.observed_cost_usd;
+      const evalMap = cy._evalCostByModel;
       let evalCostForWeekly = effectiveCost;
       if (cal.calibrated && evalMap.size > 0) {
         evalCostForWeekly = 0;
@@ -2345,7 +2505,7 @@ export async function scan(roots, {
       const isCurrent = idx === 0 && (cy._startSec !== null
         ? (nowSec >= cy._startSec && nowSec < cy._endSec)
         : (nowSec < cy._endSec));
-      const { segments, mergedMeta } = finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost);
+      const { segments, mergedMeta } = finalizeCycleDisplaySegments(cy, effectiveUsed, effectiveCost, cal);
       segResults.push({ cy, mergedMeta });
       return {
         cycle_start: cy.cycle_start,
@@ -2379,7 +2539,7 @@ export async function scan(roots, {
         tier: cy.tier,
       };
     });
-    if (snapshots && applyCycleSnapshots(snapshots, pk, outList, now.getTime(), pricingSource)) snapDirty = true;
+    if (snapshots) applyCycleSnapshots(snapshots, pk, outList, now.getTime(), pricingSource);
     const weightedMedian = (entries) => {
       if (!entries.length) return null;
       const sorted = [...entries].sort((a, b) => a.val - b.val);
@@ -2394,7 +2554,9 @@ export async function scan(roots, {
       return sorted[sorted.length - 1].val;
     };
     const tiers = [[], [], [], []];
-    for (const cy of outList) {
+    const { plan, tier } = outList[0];
+    const recent = outList.filter((cy) => (!plan || cy.plan === plan) && (!tier || cy.tier === tier)).slice(0, 4);
+    for (const cy of recent) {
       for (const seg of cy.segments) {
         if (!seg || seg.kind === 'external' || !seg.implied_weekly_usd || seg.implied_weekly_usd <= 0) continue;
         const entry = { val: seg.implied_weekly_usd, w: Math.max(1e-4, seg.used_delta || 0) };
@@ -2406,21 +2568,17 @@ export async function scan(roots, {
     }
     const poolSegBaselineRaw = tiers.reduce((res, bucket) => res ?? weightedMedian(bucket), null);
     const poolSegBaseline = poolSegBaselineRaw !== null ? roundN(poolSegBaselineRaw, 2) : null;
-    for (const cy of outList) {
+    for (const [i, cy] of outList.entries()) {
+      if (cy.frozen && Array.isArray(cy.daily_segments)) continue;
       const refBase = poolSegBaseline || cy.weekly_value_usd;
       cy.segment_baseline_usd = refBase || null;
       for (const seg of cy.segments) {
-        if (seg.kind === 'external' || !seg.implied_weekly_usd || seg.implied_weekly_usd <= 0 || !refBase || refBase <= 0) {
-          continue;
-        }
-        const ratio = roundN(refBase / seg.implied_weekly_usd, 2);
-        seg.burn_ratio = ratio;
-        if (seg.low_confidence) seg.kind = 'normal';
-        else if (ratio >= 1.4) seg.kind = 'surge';
-        else if (ratio <= 0.72) seg.kind = 'slow';
-        else seg.kind = 'normal';
+        rateBar(seg, refBase);
       }
+      cy.daily_segments = cycleCalendarDays(cy, segResults[i].mergedMeta, now, cal);
     }
+    if (snapshots && applyCycleSnapshots(snapshots, pk, outList, now.getTime(), pricingSource, true)) snapDirty = true;
+    quotaScales[pk] = poolCalendar(outList, poolSegBaseline || outList[0].weekly_value_usd);
     for (let i = 0; i < outList.length; i += 1) {
       const curVal = outList[i].weekly_value_usd;
       if (!curVal || curVal <= 0) continue;
@@ -2556,7 +2714,7 @@ export async function scan(roots, {
         creditAtScale(cy._preConvModelParts, cy._preModelWinParts, 100 / cycleRate);
       }
       if (outCy.saturated) {
-        const satExtra = Math.max(0, 1 - creditedObsFrac);
+        const satExtra = Math.max(0, 1 - creditedObsFrac - outCy.external_used_fraction);
         if (satExtra > 0 && cy._tailConvModelParts.size > 0) {
           creditBucket(cy._tailConvModelParts, cy._tailModelWinParts, satExtra);
         }
@@ -2578,7 +2736,7 @@ export async function scan(roots, {
       const prevUnknown = g >= 1 && list[g - 1] && list[g - 1]._startSec === null;
       const prevOutCy = prevUnknown ? outList[g - 1] : null;
       const prevPreObsPct = prevOutCy
-        ? Math.max(0, ((prevOutCy.saturated ? 1 : prevOutCy.used_fraction) - prevOutCy.eval_used_fraction) * 100)
+        ? Math.max(0, ((prevOutCy.saturated ? 1 : prevOutCy.used_fraction) - prevOutCy.eval_used_fraction - prevOutCy.external_used_fraction) * 100)
         : 0;
       for (const wk of WIN_KEYS) {
         if (gapEffByWin[wk] <= 0) continue;
@@ -2615,7 +2773,7 @@ export async function scan(roots, {
       };
     }
 
-    weeklyCyclesOut[pk] = outList;
+    weeklyCyclesOut[pk] = outList.map((cy) => ({ ...cy, daily_segments: cy.daily_segments.map(publicCalendarBar) }));
     const latestValid = outList.find((x) => x.weekly_value_usd !== null && x.weekly_value_usd > 0);
     weeklyValueOut[pk] = latestValid ? latestValid.weekly_value_usd : null;
   }
@@ -2783,6 +2941,7 @@ export async function scan(roots, {
     hourly_today: hourlyToday.map(([tokens, calls], hour) => ({ hour, tokens, calls })),
     d7_by_pool: d7ByPool,
     weekly_cycles: weeklyCyclesOut,
+    quota_scales: quotaScales,
     weekly_value_usd: weeklyValueOut,
     period_quota: periodQuotaOut,
     quota_calibration: quotaCalibrationOut,
