@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.9.2] - 2026-12-06
+
+### Fixed
+
+- **Backend concurrency, cache coherence, and hot-path I/O hardening** (`sidecars/agy-lens/main.mjs`, `sidecars/agy-lens/lib/{history,pb,catalog,pricing,updater}.mjs`): added a stamp-cached lightweight subagent parent index (`loadParentLinks`, `findSubagentSources` skipping full `history-cache.json` / SQLite scans on `/api/report` cache hits and refusing to cache transient lock or `EACCES` read failures), tracked `cacheDirty` to avoid rewriting unchanged `history-cache.json` while syncing vault-corrected call breakdowns and merging external vault writes before atomic flush, serialized `scanHistory` with full-observation + `peak_unsaturated` `cyclesSig` signatures, isolated per-workspace `reportCache` + `reportInFlight` coalescing with cross-workspace eviction when a DB disappears, clamped cycle-derived daily calendars to at most 3,650 days, skipped redundant `model-catalog.json` writes via on-disk comparison, destroyed abandoned redirect/non-2xx HTTPS responses, and added prefix-scoped deferred `cleanDataDir` GC for expired `.tmp` and excess `.corrupt-*` files.
+- **Frontend anti-freeze, timeout/abort, and background throttling** (`sidecars/agy-lens/web/{app,format}.js`, `sidecars/agy-lens/web/views/{overview,quota,history,share-card,share-gif}.js`): bounded `getWorkspaceUris()` startup wait to 3s while preserving `onWorkspaceChange` precedence, enforced total deadlines and immediate `AbortSignal` propagation across both `fetch` and `res.json()`, queued forced `makeLoader` refreshes without dropping `silent` semantics, enabled automatic retry after transient first-load failures, guarded overview renders against conversation/workspace drift, paused quota wake polling and share-card ambient/clock loops when `document.hidden`, added exponential backoff retries on transient/HTTP-200 wake errors, aligned pricing sync timeout to 25s, and switched poster/role-card GIF exports to cooperative `encodeGifAsync` yielding before palette quantization and between frames with early `maxBytes` abort.
+
+### Changed
+
+- **Security, installer, and automated test hardening** (`bin/cli.mjs`, `scripts/install.{sh,ps1}`, `sidecars/agy-lens/lib/{wake,quota,updater,vault,share-assets}.mjs`, `tests/{backend,frontend}-hardening.test.mjs`): added loopback/disconnect guards on LS RPCs, prototype-pollution and TOCTOU checks for auto-wake, installer lock + `SHA256SUMS.txt` verification, and 53 automated backend/frontend hardening tests.
+
 ## [2.9.1] - 2026-12-04
 
 ### Fixed
@@ -284,6 +295,7 @@ Original **Context Usage** panel by Dimitrios Ioannidis
 - Context window and model name from the app's live model catalog, with a built-in fallback table.
 - Zero tokens per refresh; conversation databases opened read-only.
 
+[2.9.2]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.2
 [2.9.1]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.1
 [2.9.0]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.0
 [2.8.8]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.8

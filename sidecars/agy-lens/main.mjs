@@ -13,7 +13,8 @@
 // import this module without starting the SidecarApp server.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, extname, join, posix, resolve } from 'node:path';
+import { readdir, stat, unlink } from 'node:fs/promises';
+import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildModelCatalog, writeModelCatalog } from './lib/catalog.mjs';
 import { buildReport, workspacePath } from './lib/context.mjs';
@@ -115,8 +116,15 @@ const QUOTA_CYCLES_PATH = join(DATA_DIR, 'quota-cycles.json');
 const WAKE_STATE_PATH = join(DATA_DIR, 'quota-wake.json');
 const QUOTA_TTL_MS = 60 * 1000;
 const HISTORY_CACHE_PATH = join(DATA_DIR, 'history-cache.json');
+const VAULT_DIR = vaultDir(DATA_DIR);
+const USAGE_LEDGER_PATH = join(VAULT_DIR, 'usage-ledger.json');
+const CYCLE_SNAPSHOTS_PATH = join(VAULT_DIR, 'cycle-snapshots.json');
 const HISTORY_TTL_MS = 60 * 1000;
 const PRICING_PATH = join(DATA_DIR, 'pricing-cache.json');
+const MANAGED_DATA_BASENAMES = [
+  HISTORY_CACHE_PATH, USAGE_LEDGER_PATH, QUOTA_CYCLES_PATH, QUOTA_RAW_PATH,
+  CATALOG_PATH, PRICING_PATH, CYCLE_SNAPSHOTS_PATH, WAKE_STATE_PATH,
+].map((path) => basename(path));
 const UPDATE_CACHE_PATH = join(DATA_DIR, 'update-cache.json');
 const SHARE_PROFILE_PATH = join(DATA_DIR, 'share-profile.json');
 const SHARE_EXPORT_DIR = join(DATA_DIR, 'share-exports');
@@ -221,6 +229,8 @@ async function pricing({ refresh = false, sync = false } = {}) {
         if (res && !res.error) {
           historyCache = null;
           reportCache.clear();
+          reportInFlight.clear();
+          reportGenerations.clear();
         }
         return res;
       })
@@ -316,10 +326,9 @@ async function installUpdate(targetVersion = null) {
 
 let historyCache = null; // { at, pricingStamp, catalogStamp, cSig, result }
 let historyInFlight = null;
+let historyScanTail = Promise.resolve();
 
 async function scanHistory(quotaCycles = null) {
-  mkdirSync(DATA_DIR, { recursive: true });
-  await (startupCatalogReady ?? refreshCatalog(false));
   if (!(await hasNodeSqlite())) {
     throw new Error('Node.js built-in SQLite (node:sqlite) is unavailable. Requires Node.js 22.5+.');
   }
@@ -327,8 +336,8 @@ async function scanHistory(quotaCycles = null) {
   const modelCatalogPath = existsSync(CATALOG_PATH) ? CATALOG_PATH : null;
   return await scanHistoryNative(defaultRoots(defaultGeminiDir()), {
     cachePath: HISTORY_CACHE_PATH,
-    vaultPath: join(vaultDir(DATA_DIR), 'usage-ledger.json'),
-    cycleSnapshotsPath: join(vaultDir(DATA_DIR), 'cycle-snapshots.json'),
+    vaultPath: USAGE_LEDGER_PATH,
+    cycleSnapshotsPath: CYCLE_SNAPSHOTS_PATH,
     pricingFile,
     modelCatalogPath,
     quotaCycles,
@@ -349,39 +358,60 @@ async function currentQuotaCycles(refresh = false) {
 
 const cyclesSig = (ledger) => {
   const pools = (ledger && ledger.pools) || {};
-  return Object.keys(pools).sort().map((pk) => {
-    const arr = Array.isArray(pools[pk]) ? pools[pk] : [];
-    return `${pk}=[${arr.map((c) => `${c.cycle_start || ''}:${c.cycle_start_source || ''}:${c.ended_at || ''}:${c.reset_time}@${c.observed_at}:${c.remaining_fraction}:${c.saturated ? 1 : 0}:${Array.isArray(c.observations) ? c.observations.length : 0}`).join(',')}]`;
-  }).join('|');
+  return JSON.stringify(Object.keys(pools).sort().map((pk) => {
+    const cycles = Array.isArray(pools[pk]) ? pools[pk] : [];
+    return [pk, cycles.map((c) => {
+      const observations = Array.isArray(c.observations) ? c.observations : [];
+      const peak = c.peak_unsaturated;
+      return [
+        c.cycle_start || '', c.cycle_start_source || '', c.ended_at || '', c.reset_time,
+        c.observed_at, c.remaining_fraction, Boolean(c.saturated), c.first_seen_at || '',
+        c.tier || '', c.plan || '', observations.map((obs) => [obs?.observed_at, obs?.remaining_fraction]),
+        peak ? [peak.observed_at || '', peak.remaining_fraction, peak.used_fraction] : null,
+      ];
+    })];
+  }));
 };
 
 async function history(refresh) {
+  const quotaCycles = await currentQuotaCycles(refresh);
   const pricingStamp = fileStamp(PRICING_PATH);
   const catalogStamp = fileStamp(CATALOG_PATH);
-  const quotaCycles = await currentQuotaCycles(refresh);
   const cSig = cyclesSig(quotaCycles);
+  const sig = `${pricingStamp}|${catalogStamp}|${cSig}`;
+  if (!refresh && historyInFlight?.sig === sig) return historyInFlight.promise;
   if (!refresh && historyCache && historyCache.pricingStamp === pricingStamp && historyCache.catalogStamp === catalogStamp && historyCache.cSig === cSig && Date.now() - historyCache.at < HISTORY_TTL_MS) {
     return historyCache.result;
   }
-  if (!historyInFlight) {
-    historyInFlight = scanHistory(quotaCycles)
-      .then((result) => {
-        historyCache = { at: Date.now(), pricingStamp: fileStamp(PRICING_PATH), catalogStamp: fileStamp(CATALOG_PATH), cSig, result };
-        return result;
-      })
-      .finally(() => { historyInFlight = null; });
-  }
-  return historyInFlight;
+  const flight = { sig, promise: null };
+  flight.promise = historyScanTail.then(async () => {
+    mkdirSync(DATA_DIR, { recursive: true });
+    await (startupCatalogReady ?? refreshCatalog(false));
+    const scanPricingStamp = fileStamp(PRICING_PATH);
+    const scanCatalogStamp = fileStamp(CATALOG_PATH);
+    flight.sig = `${scanPricingStamp}|${scanCatalogStamp}|${cSig}`;
+    const result = await scanHistory(quotaCycles);
+    historyCache = { at: Date.now(), pricingStamp: scanPricingStamp, catalogStamp: scanCatalogStamp, cSig, result };
+    return result;
+  }).finally(() => {
+    if (historyInFlight === flight) historyInFlight = null;
+  });
+  historyInFlight = flight;
+  // The queue advances on both success and failure.
+  historyScanTail = flight.promise.then(() => {}, () => {});
+  return flight.promise;
 }
 
 // --- report cache -------------------------------------------------------------
 
-const reportCache = new Map(); // conversationId -> { key, report }
+const reportCache = new Map(); // conversationId + workspace -> { key, report }
+const reportInFlight = new Map();
+const reportGenerations = new Map(); // Only slots with an outstanding build need a generation.
 const MAX_CACHED_REPORTS = 32;
 
-function cacheReport(conversationId, entry) {
-  reportCache.delete(conversationId);
-  reportCache.set(conversationId, entry);
+function cacheReport(cacheSlot, entry) {
+  reportCache.delete(cacheSlot);
+  reportCache.set(cacheSlot, entry);
   if (reportCache.size > MAX_CACHED_REPORTS) reportCache.delete(reportCache.keys().next().value);
   return entry.report;
 }
@@ -392,44 +422,56 @@ async function report(conversationId, workspaceUri) {
   }
   const conversationsDir = join(defaultGeminiDir(), 'antigravity', 'conversations');
   const db = join(conversationsDir, `${conversationId}.db`);
+  const workspace = workspacePath(workspaceUri);
+  const cacheSlot = `${conversationId}\0${workspace}`;
   if (!existsSync(db)) {
-    reportCache.delete(conversationId);
+    const prefix = `${conversationId}\0`;
+    for (const slots of [reportCache, reportGenerations, reportInFlight]) {
+      for (const key of slots.keys()) if (key.startsWith(prefix)) slots.delete(key);
+    }
     return { error: 'no-database' };
   }
   await (startupCatalogReady ?? refreshCatalog());
-  const workspace = workspacePath(workspaceUri);
   let subagentDbPaths = [];
   let archivedSubagents = [];
   let enumMap = null;
+  let sourceStamp = '';
+  let incomplete = true;
   try {
     const found = await findSubagentSources(defaultRoots(defaultGeminiDir()), conversationId, HISTORY_CACHE_PATH);
     subagentDbPaths = found.dbPaths;
     archivedSubagents = found.archivedEntries;
     enumMap = found.enums;
+    sourceStamp = found.sourceStamp || '';
+    incomplete = found.incomplete;
   } catch { /* summaries unavailable: own usage only */ }
-  const subStamps = subagentDbPaths.map((p) => `${fileStamp(p)}/${fileStamp(`${p}-wal`)}`).join(',');
-  const archStamp = archivedSubagents.length ? fileStamp(HISTORY_CACHE_PATH) : '';
-  const key = [fileStamp(db), fileStamp(`${db}-wal`), workspace, fileStamp(CATALOG_PATH), fileStamp(PRICING_PATH), subStamps, archStamp].join('|');
-  const cached = reportCache.get(conversationId);
-  if (cached && cached.key === key) return cacheReport(conversationId, cached);
+  const subStamps = subagentDbPaths.map((p) => `${p}:${fileStamp(p)}/${fileStamp(`${p}-wal`)}`).join(',');
+  const key = [fileStamp(db), fileStamp(`${db}-wal`), fileStamp(CATALOG_PATH), fileStamp(PRICING_PATH), subStamps, sourceStamp].join('|');
+  const cached = reportCache.get(cacheSlot);
+  if (cached?.key === key) return cacheReport(cacheSlot, cached);
 
-  if (!(await hasNodeSqlite())) {
-    throw new Error('Node.js built-in SQLite (node:sqlite) is unavailable. Requires Node.js 22.5+.');
-  }
-  const modelCatalogPath = existsSync(CATALOG_PATH) ? CATALOG_PATH : null;
-  const pricingFile = existsSync(PRICING_PATH) ? PRICING_PATH : null;
-  const parsed = await buildReport({
-    dbPath: db,
-    conversationId,
-    workspace,
-    modelCatalogPath,
-    pricingFile,
-    subagentDbPaths,
-    archivedSubagents,
-    enumMap,
+  const flightKey = `${cacheSlot}\0${key}${incomplete ? '\0incomplete' : ''}`;
+  if (reportInFlight.has(flightKey)) return reportInFlight.get(flightKey);
+  const generation = Symbol();
+  reportGenerations.set(cacheSlot, generation);
+  const promise = (async () => {
+    if (!(await hasNodeSqlite())) {
+      throw new Error('Node.js built-in SQLite (node:sqlite) is unavailable. Requires Node.js 22.5+.');
+    }
+    const parsed = await buildReport({
+      dbPath: db, conversationId, workspace, subagentDbPaths, archivedSubagents, enumMap,
+      modelCatalogPath: existsSync(CATALOG_PATH) ? CATALOG_PATH : null,
+      pricingFile: existsSync(PRICING_PATH) ? PRICING_PATH : null,
+    });
+    const result = { ...parsed, updatedAt: new Date().toISOString() };
+    if (!incomplete && reportGenerations.get(cacheSlot) === generation) cacheReport(cacheSlot, { key, report: result });
+    return result;
+  })().finally(() => {
+    if (reportInFlight.get(flightKey) === promise) reportInFlight.delete(flightKey);
+    if (reportGenerations.get(cacheSlot) === generation) reportGenerations.delete(cacheSlot);
   });
-  const result = { ...parsed, updatedAt: new Date().toISOString() };
-  return cacheReport(conversationId, { key, report: result });
+  reportInFlight.set(flightKey, promise);
+  return promise;
 }
 
 // --- static assets & server ---------------------------------------------------
@@ -516,6 +558,45 @@ function collectWebRoutes(dir, prefix = '') {
     }
   }
   return routes;
+}
+
+function quarantineOrder(suffix, st) {
+  // quarantineCorruptFile emits UTC YYYYMMDDhhmmss and a numeric suffix on collision.
+  const match = /^corrupt-(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d+))?$/.exec(suffix);
+  if (match) {
+    const [, year, month, day, hour, minute, second, sequence = '0'] = match;
+    const time = Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`);
+    if (Number.isFinite(time)) return { time, sequence: Number(sequence) };
+  }
+  return { time: st.ctimeMs || st.mtimeMs, sequence: 0 };
+}
+
+export async function cleanDataDir(dir = DATA_DIR, nowMs = Date.now()) {
+  const cutoff = nowMs - 3600_000;
+  const corruptByBase = new Map();
+  const files = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const file of files) {
+    if (!file.isFile()) continue;
+    const base = MANAGED_DATA_BASENAMES.find((name) => file.name.startsWith(`${name}.`));
+    if (!base) continue;
+    const suffix = file.name.slice(base.length + 1);
+    const tmp = suffix.endsWith('.tmp');
+    if (!tmp && !suffix.startsWith('corrupt-')) continue;
+    const path = join(dir, file.name);
+    try {
+      const st = await stat(path);
+      if (tmp) {
+        if (st.mtimeMs < cutoff) await unlink(path);
+      } else {
+        if (!corruptByBase.has(base)) corruptByBase.set(base, []);
+        corruptByBase.get(base).push({ path, ...quarantineOrder(suffix, st) });
+      }
+    } catch { /* file unavailable */ }
+  }
+  for (const group of corruptByBase.values()) {
+    group.sort((a, b) => b.time - a.time || b.sequence - a.sequence);
+    for (const { path } of group.slice(5)) await unlink(path).catch(() => {});
+  }
 }
 
 if (!truthy(process.env.CONTEXT_PANEL_NO_SERVER)) {
@@ -676,7 +757,8 @@ if (!truthy(process.env.CONTEXT_PANEL_NO_SERVER)) {
     }
   }, 'POST');
 
-  app.run();
+  await app.run();
+  setTimeout(() => { cleanDataDir().catch(() => {}); }, 5000).unref();
   startupCatalogReady = quota(false)
     .then((result) => { if (result?.error) return refreshCatalog(); }, () => refreshCatalog())
     .finally(() => { startupCatalogReady = null; });

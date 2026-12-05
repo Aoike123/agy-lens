@@ -10,6 +10,7 @@ import { createTranslator, normalizeLang } from '../sidecars/agy-lens/web/i18n.j
 import { createOverviewController } from '../sidecars/agy-lens/web/views/overview.js';
 import { createQuotaController, renderQuotaHtml } from '../sidecars/agy-lens/web/views/quota.js';
 import { CLASS_STAGES } from '../sidecars/agy-lens/web/views/share-game.js';
+import { encodeGif, encodeGifAsync } from '../sidecars/agy-lens/web/views/share-gif.js';
 
 function collectJsFiles(dir) {
   const out = [];
@@ -275,4 +276,399 @@ test('web-bundle bundles all web js modules and executes cleanly in VM', () => {
     clearInterval,
   };
   vm.runInNewContext(code, ctx);
+});
+
+test('getJson enforces total deadline across res.json() when AbortSignal is ignored and makeLoader clears loading', async () => {
+  const loader = makeLoader('/api/hang-body', 1000, {
+    getJson: (path, query) => getJson(path, query, async () => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise(() => {}),
+    }), { timeoutMs: 25 }),
+    paint() {},
+    keyOf: () => 'k1',
+    onMeta() {},
+    onSilent() {},
+  });
+  await loader.load();
+  assert.equal(loader.loading, false);
+  assert.equal(loader.manual, false);
+  assert.match(loader.error, /Request timeout/);
+});
+
+test('makeLoader queues a forced refresh requested while a load is in flight', async () => {
+  const calls = [];
+  let resolveFirst;
+  const loader = makeLoader('/api/queued', 1000, {
+    getJson: (_path, query) => {
+      calls.push(query);
+      if (calls.length === 1) return new Promise((r) => { resolveFirst = r; });
+      return Promise.resolve({ v: 2 });
+    },
+    paint() {},
+    keyOf: (d) => String(d && d.v),
+    onMeta() {},
+    onSilent() {},
+  });
+  const first = loader.load({ refresh: false, silent: true });
+  await loader.load({ refresh: true, silent: false });
+  assert.equal(calls.length, 1);
+  resolveFirst({ v: 1 });
+  await first;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], { refresh: 'true' });
+  assert.deepEqual(loader.data, { v: 2 });
+});
+
+test('overview controller discards response when conversationId drifts without a second refresh', async () => {
+  const origDoc = globalThis.document;
+  globalThis.document = { hidden: false };
+  try {
+    let convId = 'conv-old';
+    const resolvers = [];
+    const pane = { innerHTML: '', querySelector: () => null };
+    const ctrl = createOverviewController({
+      pane,
+      conversationId: 'conv-old',
+      getConversationId: () => convId,
+      getWorkspace: () => '/ws/1',
+      getTab: () => 'overview',
+      getHistoryLoader: () => null,
+      getQuotaLoader: () => null,
+      openKeys: new Set(),
+      getT: () => createTranslator('en'),
+      getLang: () => 'en',
+      getJson: (_path, query) => new Promise((resolveFn) => resolvers.push({ query, resolveFn })),
+      keepScroll: (fn) => fn(),
+      onSpinChange: () => {},
+    });
+
+    const p1 = ctrl.refresh();
+    convId = 'conv-new';
+    resolvers[0].resolveFn({ model: 'stale-conv', used_tokens: 5, limit_tokens: 100, used_pct: 5, free_tokens: 95, categories: [] });
+    await p1;
+
+    assert.equal(resolvers.length, 2);
+    assert.equal(resolvers[1].query.conversationId, 'conv-new');
+    assert.equal(ctrl.getReport(), null);
+
+    resolvers[1].resolveFn({ model: 'fresh-conv', used_tokens: 15, limit_tokens: 100, used_pct: 15, free_tokens: 85, categories: [] });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ctrl.getReport()?.model, 'fresh-conv');
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test('quota controller pauses wake polling when hidden, retries transient errors, and resumes onVisible', async () => {
+  const origDoc = globalThis.document;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const scheduled = [];
+  globalThis.document = { hidden: false };
+  globalThis.setTimeout = (fn, ms) => {
+    const id = { fn, ms, cleared: false };
+    scheduled.push(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (id && typeof id === 'object') id.cleared = true;
+  };
+  try {
+    let wakeCalls = 0;
+    const pane = { innerHTML: '', addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
+    const ctrl = createQuotaController({
+      pane,
+      openKeys: new Set(),
+      getTab: () => 'quota',
+      getHistoryData: () => null,
+      getT: () => createTranslator('en'),
+      getLang: () => 'en',
+      getJson: async (path) => {
+        if (path === '/api/quota') {
+          return { pools: [{ id: 'p1', category: 'gemini', remaining_fraction: 1, limits: [{ kind: 'weekly', remaining_fraction: 1, reset_time: null }] }] };
+        }
+        wakeCalls += 1;
+        if (wakeCalls === 2) throw new Error('transient error');
+        return { pools: { gemini: { auto: true, in_flight: wakeCalls < 3 } } };
+      },
+      keepScroll: (fn) => fn(),
+      setMeta: () => {},
+    });
+
+    await ctrl.loader.load();
+    await Promise.resolve();
+    assert.equal(wakeCalls, 1);
+    assert.equal(scheduled.length, 1);
+
+    // Second wake GET fails transiently while in_flight: should schedule retry backoff.
+    await scheduled.shift().fn();
+    await Promise.resolve();
+    assert.equal(wakeCalls, 2);
+    assert.equal(scheduled.length, 1);
+
+    // Hide document before retry fires: should pause polling without issuing GET #3.
+    globalThis.document.hidden = true;
+    await scheduled.shift().fn();
+    assert.equal(wakeCalls, 2);
+    assert.equal(scheduled.length, 0);
+
+    // Becoming visible triggers onVisible() and finishes wake polling.
+    globalThis.document.hidden = false;
+    ctrl.onVisible();
+    await new Promise((r) => origSetTimeout(r, 0));
+    assert.equal(wakeCalls, 3);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('encodeGifAsync honors AbortSignal and rejects early with GIF_TOO_LARGE on maxBytes', async () => {
+  const makeFrame = (r) => ({
+    rgba: new Uint8ClampedArray([r, 20, 30, 255, r + 1, 40, 60, 255, r + 2, 60, 90, 255, r + 3, 80, 120, 255]),
+    delayCs: 10,
+  });
+  const frames = [makeFrame(10), makeFrame(50), makeFrame(90)];
+  const syncBytes = encodeGif({ width: 2, height: 2, frames, scale: 1, dither: 'none' });
+  const asyncBytes = await encodeGifAsync({ width: 2, height: 2, frames, scale: 1, dither: 'none' });
+  assert.deepEqual(asyncBytes, syncBytes);
+
+  const ac = new AbortController();
+  const abortedPromise = encodeGifAsync({ width: 2, height: 2, frames, scale: 1, signal: ac.signal });
+  ac.abort();
+  await assert.rejects(abortedPromise, { code: 'ABORTED' });
+
+  await assert.rejects(
+    encodeGifAsync({ width: 2, height: 2, frames, scale: 1, maxBytes: 10 }),
+    { code: 'GIF_TOO_LARGE' },
+  );
+});
+
+test('getJson cleans up extSignal on sync fetchFn throw, aborts immediately, and reports Request timeout during res.json()', async () => {
+  let removed = 0;
+  const fakeSignal = {
+    aborted: false,
+    addEventListener() {},
+    removeEventListener() { removed += 1; },
+  };
+  await assert.rejects(
+    () => getJson('/api/sync-err', null, () => { throw new Error('sync boom'); }, { signal: fakeSignal }),
+    /sync boom/,
+  );
+  assert.equal(removed, 1);
+
+  const ac = new AbortController();
+  const pending = getJson('/api/ignore-abort', null, () => new Promise(() => {}), { signal: ac.signal, timeoutMs: 5000 });
+  ac.abort();
+  await assert.rejects(Promise.race([pending, new Promise((r) => setTimeout(r, 50))]), { name: 'AbortError' });
+
+  await assert.rejects(
+    () => getJson('/api/json-abort-timeout', null, async (_u, init) => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+      }),
+    }), { timeoutMs: 25 }),
+    /Request timeout/,
+  );
+});
+
+test('makeLoader preserves silent:true on queued forced refresh so error payload does not clobber data', async () => {
+  let resolveSecond;
+  let call = 0;
+  const loader = makeLoader('/api/silent-queue', 0, {
+    getJson: () => {
+      call += 1;
+      if (call === 1) return Promise.resolve({ ok: 1 });
+      if (call === 2) return new Promise((r) => { resolveSecond = r; });
+      return Promise.resolve({ error: 'failed' });
+    },
+    paint() {},
+    keyOf: (d) => JSON.stringify(d),
+    onMeta() {},
+    onSilent() {},
+  });
+  await loader.load();
+  const second = loader.load({ refresh: false, silent: true });
+  await loader.load({ refresh: true, silent: true });
+  resolveSecond({ ok: 2 });
+  await second;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(call, 3);
+  assert.deepEqual(loader.data, { ok: 2 });
+});
+
+test('quota controller retries on HTTP 200 error response and does not fire wake GET from onMeta when hidden', async () => {
+  const origDoc = globalThis.document;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const scheduled = [];
+  globalThis.document = { hidden: false };
+  globalThis.setTimeout = (fn, ms) => {
+    const id = { fn, ms, cleared: false };
+    scheduled.push(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (id && typeof id === 'object') id.cleared = true;
+  };
+  try {
+    let wakeCalls = 0;
+    let quotaCalls = 0;
+    const pane = { innerHTML: '', addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
+    const ctrl = createQuotaController({
+      pane,
+      openKeys: new Set(),
+      getTab: () => 'quota',
+      getHistoryData: () => null,
+      getT: () => createTranslator('en'),
+      getLang: () => 'en',
+      getJson: async (path) => {
+        if (path === '/api/quota') {
+          quotaCalls += 1;
+          return { pools: [{ id: 'p1', category: 'gemini', remaining_fraction: 1, limits: [{ kind: 'weekly', remaining_fraction: 1, reset_time: null }] }] };
+        }
+        wakeCalls += 1;
+        if (wakeCalls === 2) return { error: 'failed' };
+        return { pools: { gemini: { auto: true, in_flight: wakeCalls < 3 } } };
+      },
+      keepScroll: (fn) => fn(),
+      setMeta: () => {},
+    });
+
+    await ctrl.loader.load();
+    await Promise.resolve();
+    assert.equal(wakeCalls, 1);
+    assert.equal(scheduled.length, 1);
+
+    // HTTP 200 { error: 'failed' } while in_flight schedules retry instead of dropping poll.
+    await scheduled.shift().fn();
+    await Promise.resolve();
+    assert.equal(wakeCalls, 2);
+    assert.equal(scheduled.length, 1);
+
+    // Clear timer by firing while hidden, then trigger quota silent refresh (onMeta) while still hidden.
+    globalThis.document.hidden = true;
+    await scheduled.shift().fn();
+    await ctrl.loader.load({ refresh: false, silent: true });
+    assert.equal(quotaCalls, 2);
+    assert.equal(wakeCalls, 2);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('encodeGifAsync supports mid-encoding abort after frame 0', async () => {
+  const makeFrame = (r) => ({
+    rgba: new Uint8ClampedArray([r, 20, 30, 255, r + 1, 40, 60, 255, r + 2, 60, 90, 255, r + 3, 80, 120, 255]),
+    delayCs: 10,
+  });
+  const frames = [makeFrame(10), makeFrame(50), makeFrame(90), makeFrame(130)];
+  const origSetTimeout = globalThis.setTimeout;
+  const ac = new AbortController();
+  let yields = 0;
+  globalThis.setTimeout = (fn, ms) => {
+    yields += 1;
+    if (yields === 3) ac.abort(); // Abort after frame 0 has been encoded, before frame 1
+    return origSetTimeout(fn, ms);
+  };
+  try {
+    await assert.rejects(
+      encodeGifAsync({ width: 2, height: 2, frames, scale: 1, signal: ac.signal }),
+      { code: 'ABORTED' },
+    );
+    assert.equal(yields, 3);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test('getJson short-circuits pre-aborted extSignal and normalizes header-timeout AbortError to Request timeout', async () => {
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let called = 0;
+  await assert.rejects(
+    () => getJson('/api/never', null, () => { called += 1; return Promise.resolve({}); }, { signal: preAborted.signal }),
+    { name: 'AbortError' },
+  );
+  assert.equal(called, 0);
+
+  await assert.rejects(
+    () => getJson('/api/header-abort-timeout', null, (_u, init) => new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+    }), { timeoutMs: 25 }),
+    /Request timeout/,
+  );
+});
+
+test('quota controller skips wake GET on onSilent when hidden or when backoff timer is pending', async () => {
+  const origDoc = globalThis.document;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const scheduled = [];
+  globalThis.document = { hidden: false };
+  globalThis.setTimeout = (fn, ms) => {
+    const id = { fn, ms, cleared: false };
+    scheduled.push(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (id && typeof id === 'object') id.cleared = true;
+  };
+  try {
+    let wakeCalls = 0;
+    let quotaRev = 1;
+    const pane = { innerHTML: '', addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
+    const ctrl = createQuotaController({
+      pane,
+      openKeys: new Set(),
+      getTab: () => 'quota',
+      getHistoryData: () => null,
+      getT: () => createTranslator('en'),
+      getLang: () => 'en',
+      getJson: async (path) => {
+        if (path === '/api/quota') {
+          return { pools: [{ id: 'p1', category: 'gemini', remaining_fraction: quotaRev === 1 ? 1 : 0.5, limits: [{ kind: 'weekly', remaining_fraction: 1, reset_time: null }] }] };
+        }
+        wakeCalls += 1;
+        if (wakeCalls === 2) throw new Error('transient error');
+        return { pools: { gemini: { auto: true, in_flight: true } } };
+      },
+      keepScroll: (fn) => fn(),
+      setMeta: () => {},
+    });
+
+    await ctrl.loader.load();
+    await Promise.resolve();
+    assert.equal(wakeCalls, 1);
+    assert.equal(scheduled.length, 1);
+
+    // Fail wake GET #2 to arm backoff timer #2
+    await scheduled.shift().fn();
+    await Promise.resolve();
+    assert.equal(wakeCalls, 2);
+    assert.equal(scheduled.length, 1);
+
+    // Changed quota payload triggers onSilent while backoff timer is pending -> must NOT bypass backoff timer
+    quotaRev = 2;
+    await ctrl.loader.load({ refresh: false, silent: true });
+    assert.equal(wakeCalls, 2);
+
+    // Hidden onSilent when no timer is pending -> must NOT call wake GET either
+    scheduled.shift();
+    globalThis.document.hidden = true;
+    quotaRev = 3;
+    await ctrl.loader.load({ refresh: false, silent: true });
+    assert.equal(wakeCalls, 2);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });

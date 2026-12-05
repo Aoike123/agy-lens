@@ -1346,7 +1346,7 @@ export function createHistoryController({
     const t = getT();
     const lang = getLang();
     try {
-      const res = await getJson('/api/pricing', { refresh: 'true' });
+      const res = await getJson('/api/pricing', { refresh: 'true' }, { timeoutMs: 25000 });
       if (res && res.error) {
         setPricingNotice(false, t('pricingSyncFail') + (res.message ? ` (${res.message})` : ''));
       } else {

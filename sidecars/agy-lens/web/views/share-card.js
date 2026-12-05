@@ -1991,8 +1991,9 @@ function abortActiveMotion() {
 function startClockRefreshIfNeeded() {
   stopClockRefresh();
   if (!modalState.open || modalState.style !== 'mountain') return;
+  if (typeof document !== 'undefined' && document.hidden) return;
   modalState.clockTimer = setInterval(() => {
-    if (!modalState.open || modalState.style !== 'mountain') {
+    if (!modalState.open || modalState.style !== 'mountain' || (typeof document !== 'undefined' && document.hidden)) {
       stopClockRefresh();
       return;
     }
@@ -2003,6 +2004,7 @@ function startClockRefreshIfNeeded() {
 function startAmbientIfNeeded() {
   stopAmbient();
   if (!modalState.open || modalState.style !== 'pixel-role') return;
+  if (typeof document !== 'undefined' && document.hidden) return;
   const canvas = document.querySelector('#share-modal .share-layer:not(.is-leaving) .share-vfx-canvas');
   if (!canvas) return;
   const prof = currentProfile();
@@ -3037,8 +3039,15 @@ function onShareKeydown(e) {
 
 function onShareVisibilityChange() {
   if (!modalState.open) return;
-  if (document.hidden) stopLiveRaf();
-  else startLivePreviewIfNeeded();
+  if (document.hidden) {
+    stopLiveRaf();
+    stopAmbient();
+    stopClockRefresh();
+  } else {
+    startLivePreviewIfNeeded();
+    startAmbientIfNeeded();
+    startClockRefreshIfNeeded();
+  }
 }
 
 function onShareResize() {

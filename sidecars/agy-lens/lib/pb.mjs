@@ -226,13 +226,12 @@ export function writeJsonAtomic(filePath, data) {
   }
 }
 
-export function fileStamp(filePath) {
+export function fileStamp(filePath, missing = '-') {
   try {
-    const s = statSync(filePath);
-    return `${s.mtimeMs}:${s.size}`;
-  } catch {
-    return '-';
-  }
+    const st = statSync(filePath, { throwIfNoEntry: false });
+    if (st) return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch { /* unavailable */ }
+  return missing;
 }
 
 const pad2 = (n) => String(n).padStart(2, '0');

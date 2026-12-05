@@ -13,8 +13,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { crc32 } from 'node:zlib';
 import { parseArgs } from '../bin/cli.mjs';
-import { isValidPoolSlug } from '../sidecars/agy-lens/lib/catalog.mjs';
-import { CACHE_VERSION, findSubagentDbs, scan } from '../sidecars/agy-lens/lib/history.mjs';
+import { buildModelCatalog, isValidPoolSlug, writeModelCatalog } from '../sidecars/agy-lens/lib/catalog.mjs';
+import { CACHE_VERSION, findSubagentDbs, findSubagentSources, scan } from '../sidecars/agy-lens/lib/history.mjs';
 import { encodeVarint, writeJsonAtomic } from '../sidecars/agy-lens/lib/pb.mjs';
 import { fetchHttpsJson } from '../sidecars/agy-lens/lib/pricing.mjs';
 import { lsRequest, parseQuotaSummary } from '../sidecars/agy-lens/lib/quota.mjs';
@@ -161,6 +161,88 @@ test('invalid HTTPS redirects reject the pricing request', async (t) => {
     pending.catch(() => {});
     req.emit('error', new Error('fixture closed'));
   }
+});
+
+test('pricing destroys the redirect response and the non-2xx response at its destination', async (t) => {
+  let receive;
+  t.mock.method(https, 'get', (_url, _options, cb) => { receive = cb; return new EventEmitter(); });
+  const pending = fetchHttpsJson('https://pricing.invalid/');
+  const redirect = { statusCode: 302, headers: { location: '/next' }, destroy: t.mock.fn(), resume() {} };
+  const unavailable = { statusCode: 503, headers: {}, destroy: t.mock.fn(), resume() {} };
+  receive(redirect);
+  receive(unavailable);
+  await assert.rejects(pending, /HTTP 503/);
+  assert.equal(redirect.destroy.mock.callCount(), 1);
+  assert.equal(unavailable.destroy.mock.callCount(), 1);
+});
+
+test('model catalog preserves an identical file across cold and warm writes', (t) => {
+  const file = join(tempDir(t), 'model-catalog.json');
+  const models = { models: { flash: { maxTokens: 100 } } };
+  const catalog = buildModelCatalog(models);
+  const formatted = JSON.stringify(catalog, null, 2) + '\n';
+  fs.writeFileSync(file, formatted);
+  fs.utimesSync(file, 1000, 1000);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(writeModelCatalog(file, models), catalog);
+    assert.equal(fs.readFileSync(file, 'utf8'), formatted);
+  }
+  fs.writeFileSync(file, formatted.replace('100', '101'));
+  fs.utimesSync(file, 1000, 1000);
+  writeModelCatalog(file, models);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), catalog);
+  models.models.flash.maxTokens = 200;
+  writeModelCatalog(file, models);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).flash.maxTokens, 200);
+});
+
+test('model catalog corrects a competing replacement made immediately after its own rename', (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, 'model-catalog.json');
+  const other = join(dir, 'other.json');
+  const models = { models: { flash: { maxTokens: 100 } } };
+  fs.writeFileSync(other, '{"flash":{"maxTokens":200}}');
+  const rename = fs.renameSync;
+  mockFs(t, 'renameSync', (from, to) => {
+    rename(from, to);
+    if (to === file && fs.existsSync(other)) rename(other, file);
+  });
+  writeModelCatalog(file, models);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).flash.maxTokens, 200);
+  writeModelCatalog(file, models);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), buildModelCatalog(models));
+});
+
+test('cleanup removes only expired managed temps and keeps five quarantines per target', async (t) => {
+  const dir = tempDir(t);
+  setEnv(t, { CONTEXT_PANEL_NO_SERVER: '1' });
+  const { cleanDataDir } = await import('../sidecars/agy-lens/main.mjs');
+  const nowMs = Date.UTC(2026, 0, 1);
+  const cutoff = (nowMs - 3600_000) / 1000;
+  const write = (name, mtime) => {
+    const path = join(dir, name);
+    fs.writeFileSync(path, '');
+    fs.utimesSync(path, mtime, mtime);
+  };
+  const keep = ['unrelated.tmp', 'history-cache.json.tmp',
+    'history-cache.jsonx.1.tmp', 'history-cache.json.bak1', 'update-cache.json.1.tmp'];
+  for (const name of keep) write(name, cutoff - 1);
+  write('quota-wake.json.boundary.tmp', cutoff);
+  keep.push('quota-wake.json.boundary.tmp');
+  write('history-cache.json.123.456.tmp', cutoff - 1);
+
+  // The first five are newest by quarantine time. The legacy name has a recent ctime.
+  const suffixes = ['legacy', '20000105000000', '20000104000000', '20000103000000',
+    '20000102000000.10', '20000102000000.2', '20000101000000'];
+  for (const base of ['history-cache.json', 'usage-ledger.json', 'other.json']) {
+    for (const [i, suffix] of suffixes.entries()) {
+      const name = `${base}.corrupt-${suffix}`;
+      write(name, 1000 + i); // Original mtimes put the oldest quarantines first.
+      if (base === 'other.json' || i < 5) keep.push(name);
+    }
+  }
+  await cleanDataDir(dir, nowMs);
+  assert.deepEqual(fs.readdirSync(dir).sort(), keep.sort());
 });
 
 test('failed atomic rename leaves the primary JSON intact and removes the temporary file', (t) => {
@@ -323,6 +405,225 @@ test('history ignores malformed archived rows and keeps valid usage', async (t) 
   const { totals } = await scan([[dir, 'desktop']], { cachePath, days: 1 });
   assert.equal(totals.all.calls, 1);
   assert.equal(totals.all.input, 7);
+});
+
+test('history skips a full-hit cache write and persists changed parent metadata on a hit', async (t) => {
+  const dir = tempDir(t);
+  setEnv(t, { ANTIGRAVITY_GEMINI_DIR: dir });
+  const root = join(dir, 'conversations');
+  fs.mkdirSync(root);
+  const child = join(root, 'child.db');
+  new DatabaseSync(child).close();
+  const roots = [[root, 'desktop']];
+  const cachePath = join(dir, 'history-cache.json');
+  const options = { cachePath, stats: {}, days: 1 };
+  await scan(roots, options);
+  assert.equal(options.stats.misses, 1);
+  fs.utimesSync(cachePath, 1000, 1000);
+  const stamp = fs.statSync(cachePath).mtimeMs;
+  await scan(roots, options);
+  assert.equal(options.stats.hits, 1);
+  assert.equal(options.stats.misses, 0);
+  assert.equal(fs.statSync(cachePath).mtimeMs, stamp);
+
+  const summary = new DatabaseSync(join(dir, 'conversation_summaries.db'));
+  try {
+    summary.exec("CREATE TABLE conversation_summaries (conversation_id, parent_conversation_id); INSERT INTO conversation_summaries VALUES ('child', 'parent')");
+  } finally { summary.close(); }
+  await scan(roots, options);
+  assert.equal(options.stats.hits, 1);
+  assert.equal(JSON.parse(fs.readFileSync(cachePath, 'utf8')).dbs[child].parent, 'parent');
+});
+
+test('history persists richer vault usage in an existing archive with identical metadata', async (t) => {
+  const dir = tempDir(t);
+  setEnv(t, { ANTIGRAVITY_GEMINI_DIR: dir });
+  const key = join(dir, 'deleted.db');
+  const cachePath = join(dir, 'history-cache.json');
+  const vaultPath = join(dir, 'usage-ledger.json');
+  const scanArchive = () => scan([[dir, 'desktop']], { cachePath, vaultPath, days: 1 });
+  const entry = (calls, input, bucket = 900) => ({
+    title: 'Deleted', archived: true, bucket_sec: bucket, calls: [[120, 'model', input, 0, 0, 0, calls, 0]],
+  });
+  writeJsonAtomic(cachePath, { version: CACHE_VERSION, dbs: { [key]: entry(1, 10) } });
+  const finer = entry(2, 20, 60);
+  const split = { ...finer, calls: [[60, 'model', 10, 0, 0, 0, 1, 0], [120, 'model', 10, 0, 0, 0, 1, 0]] };
+  for (const richer of [entry(2, 10), entry(2, 20), finer, split]) {
+    writeJsonAtomic(vaultPath, { version: 1, convs: { [key]: richer } });
+    await scanArchive();
+    assert.deepEqual(JSON.parse(fs.readFileSync(cachePath, 'utf8')).dbs[key], richer);
+  }
+  fs.utimesSync(cachePath, 1000, 1000);
+  const stamp = fs.statSync(cachePath).mtimeMs;
+  await scanArchive();
+  assert.equal(fs.statSync(cachePath).mtimeMs, stamp);
+});
+
+test('history merges a vault published by another process after the initial read', async (t) => {
+  const dir = tempDir(t);
+  setEnv(t, { ANTIGRAVITY_GEMINI_DIR: dir });
+  const cachePath = join(dir, 'history-cache.json');
+  const vaultPath = join(dir, 'usage-ledger.json');
+  const staged = join(dir, 'external-ledger.json');
+  const local = join(dir, 'local.db');
+  const external = join(dir, 'external.db');
+  const shared = join(dir, 'shared.db');
+  const diskKey = process.platform === 'win32' ? shared.toUpperCase() : shared;
+  const ours = { archived: true, title: 'From scan', calls: [[120, 'model', 7, 3, 0, 0, 1, 0]] };
+  const theirs = { archived: true, agent: 'worker', calls: [[120, 'model', 9, 5, 0, 0, 2, 0]] };
+  writeJsonAtomic(cachePath, { version: CACHE_VERSION, dbs: { [local]: ours, [shared]: ours } });
+  writeJsonAtomic(vaultPath, { version: 1, convs: {} });
+  writeJsonAtomic(staged, { version: 1, convs: { [external]: theirs, [diskKey]: theirs } });
+
+  const read = fs.readFileSync;
+  mockFs(t, 'readFileSync', (path, ...args) => {
+    const contents = read(path, ...args);
+    if (path === vaultPath && fs.existsSync(staged)) {
+      execFileSync(process.execPath, ['-e', "require('node:fs').renameSync(process.argv[1], process.argv[2])", staged, vaultPath]);
+    }
+    return contents;
+  });
+  await scan([[dir, 'desktop']], { cachePath, vaultPath, days: 1 });
+  const { convs } = JSON.parse(read(vaultPath, 'utf8'));
+  assert.deepEqual(convs[external], theirs);
+  assert.deepEqual(convs[local], ours);
+  const sharedKeys = Object.keys(convs).filter((k) => k === shared || k === diskKey);
+  assert.equal(sharedKeys.length, 1);
+  assert.deepEqual(convs[sharedKeys[0]], { ...theirs, title: ours.title });
+});
+
+test('history writes a corrected input/output split with unchanged archive totals', async (t) => {
+  const dir = tempDir(t);
+  setEnv(t, { ANTIGRAVITY_GEMINI_DIR: dir });
+  const key = join(dir, 'deleted.db');
+  const cachePath = join(dir, 'history-cache.json');
+  const vaultPath = join(dir, 'usage-ledger.json');
+  const old = { archived: true, bucket_sec: 60, calls: [[120, 'model', 8, 2, 0, 0, 1, 0]] };
+  const corrected = { ...old, calls: [[120, 'model', 2, 8, 0, 0, 1, 0]] };
+  writeJsonAtomic(cachePath, { version: CACHE_VERSION, dbs: { [key]: old } });
+  writeJsonAtomic(vaultPath, { version: 1, convs: { [key]: corrected } });
+  await scan([[dir, 'desktop']], { cachePath, vaultPath, days: 1 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(cachePath, 'utf8')).dbs[key], corrected);
+});
+
+test('ancient cycle and segment starts keep the daily calendar within 3650 days', async () => {
+  const now = new Date(2026, 0, 10, 12);
+  const quotaCycles = { pools: { gemini: [{
+    cycle_start: '2000-01-01T00:00:00Z', observed_at: now.toISOString(),
+    reset_time: new Date(2026, 0, 11).toISOString(), remaining_fraction: 0.5,
+  }] } };
+  const { quota_scales } = await scan([], { days: 7, quotaCycles, now });
+  const calendar = quota_scales.gemini.daily;
+  assert.equal(calendar.at(-1).date, '2026-01-10');
+  assert.ok(calendar.length <= 3650, `expanded to ${calendar.length} days`);
+});
+
+test('subagent index reuses unchanged sources and detects cache, summary DB and WAL changes', async (t) => {
+  const dir = tempDir(t);
+  setEnv(t, { ANTIGRAVITY_GEMINI_DIR: dir });
+  const root = join(dir, 'conversations');
+  fs.mkdirSync(root);
+  const child = join(root, 'child.db');
+  fs.writeFileSync(child, '');
+  const cachePath = join(dir, 'history-cache.json');
+  const dbs = { [child]: { calls: [[1000, 'model', 7, 3, 0, 0]] } };
+  const writeCache = (model) => {
+    writeJsonAtomic(cachePath, { version: CACHE_VERSION, dbs, enums: { 1: model } });
+    fs.utimesSync(cachePath, 1000, 1000); // Same length and mtime across atomic replacements.
+  };
+  writeCache('one');
+  let cacheReads = 0;
+  const read = fs.readFileSync;
+  mockFs(t, 'readFileSync', (path, ...args) => {
+    if (path === cachePath) cacheReads++;
+    return read(path, ...args);
+  });
+  const lookup = (id) => findSubagentSources([[root, 'desktop']], id, cachePath);
+  const summary = new DatabaseSync(join(dir, 'conversation_summaries.db'));
+  try {
+    summary.exec("CREATE TABLE conversation_summaries (conversation_id, parent_conversation_id); INSERT INTO conversation_summaries VALUES ('child', 'parent')");
+    const first = await lookup('parent');
+    assert.deepEqual(first.dbPaths, [child]);
+    assert.equal(cacheReads, 1);
+    const prepare = t.mock.method(DatabaseSync.prototype, 'prepare');
+    const parse = t.mock.method(JSON, 'parse');
+    fs.unlinkSync(child);
+    const warm = await lookup('parent');
+    assert.deepEqual(warm.dbPaths, []);
+    assert.deepEqual(warm.archivedEntries, [dbs[child]]);
+    assert.equal(warm.sourceStamp, first.sourceStamp);
+    await lookup('unrelated');
+    assert.equal(cacheReads, 1);
+    assert.equal(prepare.mock.callCount(), 0);
+    assert.equal(parse.mock.callCount(), 0);
+
+    writeCache('two');
+    const changedCache = await lookup('parent');
+    assert.notEqual(changedCache.sourceStamp, first.sourceStamp);
+    assert.equal(changedCache.enums[1], 'two');
+
+    summary.exec("CREATE TABLE conversation_parents (conversation_id, parent_id); INSERT INTO conversation_parents VALUES ('parent', 'grandparent')");
+    const changedDb = await lookup('grandparent');
+    assert.notEqual(changedDb.sourceStamp, changedCache.sourceStamp);
+    assert.deepEqual(changedDb.archivedEntries, [dbs[child]]);
+
+    summary.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+    const beforeWal = await lookup('grandparent');
+    summary.exec("UPDATE conversation_parents SET parent_id='another'");
+    const changedWal = await lookup('another');
+    assert.notEqual(changedWal.sourceStamp, beforeWal.sourceStamp);
+    assert.deepEqual(changedWal.archivedEntries, [dbs[child]]);
+  } finally { summary.close(); }
+});
+
+test('subagent lookup retries a locked summary with the same filesystem stamp', async (t) => {
+  const dir = tempDir(t);
+  const root = join(dir, 'conversations');
+  fs.mkdirSync(root);
+  const child = join(root, 'child.db');
+  fs.writeFileSync(child, '');
+  const lookup = () => findSubagentSources([[root, 'desktop']], 'parent');
+  const summary = new DatabaseSync(join(dir, 'conversation_summaries.db'));
+  try {
+    summary.exec(`
+      CREATE TABLE conversation_summaries (conversation_id);
+      CREATE TABLE conversation_parents (conversation_id, parent_id);
+      INSERT INTO conversation_parents VALUES ('child', 'parent');
+      BEGIN EXCLUSIVE;
+    `);
+    const locked = await lookup();
+    assert.deepEqual(locked.dbPaths, []);
+    summary.exec('ROLLBACK');
+    const recovered = await lookup();
+    assert.equal(recovered.sourceStamp, locked.sourceStamp);
+    assert.deepEqual(recovered.dbPaths, [child]);
+    assert.equal(locked.incomplete, true);
+    assert.equal(recovered.incomplete, false);
+  } finally { summary.close(); }
+});
+
+test('subagent lookup retries an EACCES cache read with the same filesystem stamp', async (t) => {
+  const dir = tempDir(t);
+  const root = join(dir, 'conversations');
+  const cachePath = join(dir, 'history-cache.json');
+  const child = { archived: true, parent: 'parent', calls: [[120, 'model', 7, 3, 0, 0, 1, 0]] };
+  writeJsonAtomic(cachePath, { version: CACHE_VERSION, dbs: { [join(root, 'child.db')]: child } });
+  const read = fs.readFileSync;
+  let cacheReads = 0;
+  mockFs(t, 'readFileSync', (path, ...args) => {
+    if (path === cachePath && ++cacheReads === 1) throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+    return read(path, ...args);
+  });
+  const lookup = () => findSubagentSources([[root, 'desktop']], 'parent', cachePath);
+  const denied = await lookup();
+  const recovered = await lookup();
+  assert.equal(recovered.sourceStamp, denied.sourceStamp);
+  assert.deepEqual(denied.archivedEntries, []);
+  assert.deepEqual(recovered.archivedEntries, [child]);
+  assert.equal(denied.incomplete, true);
+  assert.equal(recovered.incomplete, false);
+  await lookup();
+  assert.equal(cacheReads, 2);
 });
 
 test('subagent lookup accepts local slugs and ignores unsafe IDs from conversation summaries', async (t) => {

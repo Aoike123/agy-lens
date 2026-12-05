@@ -729,31 +729,66 @@ async function fetchJsonWithTimeout(url, init, fetchFn, { timeoutMs = 15000, sig
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   let timer = null;
   let onExtAbort = null;
-  if (ac && extSignal) {
-    if (extSignal.aborted) ac.abort(extSignal.reason);
-    else {
-      onExtAbort = () => ac.abort(extSignal.reason);
-      extSignal.addEventListener('abort', onExtAbort, { once: true });
+  let timedOut = false;
+  let extAborted = false;
+  const makeAbortErr = () => {
+    if (extSignal?.reason instanceof Error) return extSignal.reason;
+    const err = new Error('Request aborted');
+    err.name = 'AbortError';
+    return err;
+  };
+  let extAbortPromise = null;
+  if (extSignal) {
+    if (extSignal.aborted) {
+      extAborted = true;
+      if (ac) try { ac.abort(extSignal.reason); } catch { /* ignore */ }
+      extAbortPromise = Promise.reject(makeAbortErr());
+    } else {
+      extAbortPromise = new Promise((_, reject) => {
+        onExtAbort = () => {
+          extAborted = true;
+          if (ac) try { ac.abort(extSignal.reason); } catch { /* ignore */ }
+          reject(makeAbortErr());
+        };
+        extSignal.addEventListener('abort', onExtAbort, { once: true });
+      });
     }
+    extAbortPromise.catch(() => {});
   }
-  const reqInit = ac ? { ...(init || {}), signal: ac.signal } : init;
-  const fetchPromise = reqInit ? fetchFn(url, reqInit) : fetchFn(url);
+  const timeoutPromise = ms > 0
+    ? new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        if (ac) try { ac.abort(); } catch { /* ignore */ }
+        reject(new Error('Request timeout'));
+      }, ms);
+    })
+    : null;
+  if (timeoutPromise) timeoutPromise.catch(() => {});
+  const racers = [timeoutPromise, extAbortPromise].filter(Boolean);
   try {
-    const res = ms > 0
-      ? await Promise.race([
-        fetchPromise,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            if (ac) try { ac.abort(); } catch { /* ignore */ }
-            reject(new Error('Request timeout'));
-          }, ms);
-        }),
-      ])
-      : await fetchPromise;
+    if (extSignal?.aborted) throw makeAbortErr();
+    const reqInit = ac ? { ...(init || {}), signal: ac.signal } : init;
+    const fetchPromise = Promise.resolve(reqInit ? fetchFn(url, reqInit) : fetchFn(url));
+    fetchPromise.catch(() => {});
+    let res;
+    try {
+      res = racers.length
+        ? await Promise.race([fetchPromise, ...racers])
+        : await fetchPromise;
+    } catch (err) {
+      if (timedOut) throw new Error('Request timeout');
+      if (extAborted || extSignal?.aborted) throw makeAbortErr();
+      throw err;
+    }
     let payload = null;
     try {
-      payload = await res.json();
+      const jsonPromise = Promise.resolve(res.json());
+      jsonPromise.catch(() => {});
+      payload = await (racers.length ? Promise.race([jsonPromise, ...racers]) : jsonPromise);
     } catch {
+      if (timedOut) throw new Error('Request timeout');
+      if (extAborted || extSignal?.aborted) throw makeAbortErr();
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       throw new Error('Invalid JSON response');
     }
@@ -792,8 +827,15 @@ export function makeLoader(path, staleMs, { getJson: getJsonFn, paint, keyOf, on
     }
   };
   const st = { data: null, lastKey: '', loading: false, manual: false, error: null, loadedAt: 0 };
+  let pendingForce = null;
   st.load = async ({ refresh = false, silent = false } = {}) => {
-    if (st.loading) return;
+    if (st.loading) {
+      if (refresh) {
+        if (!pendingForce) pendingForce = { silent: Boolean(silent) };
+        else if (!silent) pendingForce.silent = false;
+      }
+      return;
+    }
     const bg = silent && Boolean(st.data);
     st.loading = true;
     st.manual = !bg;
@@ -821,6 +863,11 @@ export function makeLoader(path, staleMs, { getJson: getJsonFn, paint, keyOf, on
       st.manual = false;
       if (onBusyChange) onBusyChange();
       if (!bg) safePaint();
+      if (pendingForce) {
+        const next = pendingForce;
+        pendingForce = null;
+        void st.load({ refresh: true, silent: next.silent });
+      }
     }
   };
   st.open = () => {

@@ -523,11 +523,7 @@ function checkAborted(signal) {
   if (signal && signal.aborted) throw makeAbortError();
 }
 
-/**
- * Encode RGBA frames to an animated GIF89a Uint8Array with exact integer scaling
- * and delta-cropped transparent sub-frames.
- */
-export function encodeGif({
+function prepareGifEncode({
   width,
   height,
   frames,
@@ -537,6 +533,7 @@ export function encodeGif({
   priorityMask = null,
   dither = 'none',
   signal = null,
+  maxBytes = Infinity,
 } = {}) {
   if (!Array.isArray(frames) || !frames.length) throw new Error('encodeGif requires at least 1 frame');
   checkAborted(signal);
@@ -574,6 +571,14 @@ export function encodeGif({
   const curIdx = new Uint8Array(nativePixels);
   const errBuf = useFloyd ? new Float32Array((width + 2) * 6) : null;
   let lastDelayOffset = -1;
+
+  const checkSizeLimit = () => {
+    if (Number.isFinite(maxBytes) && out.length > maxBytes) {
+      const err = new Error(`GIF size (${out.length} bytes) exceeds ${maxBytes} byte limit`);
+      err.code = 'GIF_TOO_LARGE';
+      throw err;
+    }
+  };
 
   const mapFrameToNative = (rgba, dst) => {
     if (useFloyd && errBuf) {
@@ -694,7 +699,7 @@ export function encodeGif({
     for (let i = 0; i < lzw.length; i += 1) out.push(lzw[i]);
   };
 
-  for (let f = 0; f < frames.length; f += 1) {
+  const encodeFrame = (f) => {
     checkAborted(signal);
     const delayCs = Math.max(2, Math.round(frames[f].delayCs ?? defaultDelayCs));
     mapFrameToNative(frames[f].rgba, curIdx);
@@ -704,7 +709,8 @@ export function encodeGif({
         subX: 0, subY: 0, subW: width, subH: height,
         nativeIndices: curIdx, delayCs, useTransparent: false,
       });
-      continue;
+      checkSizeLimit();
+      return;
     }
 
     let minX = width;
@@ -729,7 +735,7 @@ export function encodeGif({
       const merged = Math.min(65535, prevDelay + delayCs);
       out[lastDelayOffset] = merged & 255;
       out[lastDelayOffset + 1] = (merged >>> 8) & 255;
-      continue;
+      return;
     }
 
     const subW = maxX - minX + 1;
@@ -755,10 +761,49 @@ export function encodeGif({
       subX: minX, subY: minY, subW, subH,
       nativeIndices: subNative, delayCs, useTransparent: true,
     });
-  }
+    checkSizeLimit();
+  };
 
-  out.push(0x3b); // GIF trailer
-  return new Uint8Array(out);
+  const finalize = () => {
+    out.push(0x3b); // GIF trailer
+    checkSizeLimit();
+    return new Uint8Array(out);
+  };
+
+  return { frameCount: frames.length, encodeFrame, finalize };
+}
+
+/**
+ * Encode RGBA frames to an animated GIF89a Uint8Array with exact integer scaling
+ * and delta-cropped transparent sub-frames.
+ */
+export function encodeGif(opts = {}) {
+  const session = prepareGifEncode(opts);
+  for (let f = 0; f < session.frameCount; f += 1) session.encodeFrame(f);
+  return session.finalize();
+}
+
+/**
+ * Async cooperative GIF89a encoder that yields to the UI event loop between frames,
+ * checks AbortSignal across yields, and stops early when exceeding maxBytes.
+ */
+export async function encodeGifAsync({ yieldEveryFrames = 1, ...opts } = {}) {
+  if (!Array.isArray(opts.frames) || !opts.frames.length) throw new Error('encodeGif requires at least 1 frame');
+  checkAborted(opts.signal);
+  await new Promise((r) => setTimeout(r, 0));
+  checkAborted(opts.signal);
+  const session = prepareGifEncode(opts);
+  const step = Math.max(1, Math.round(yieldEveryFrames));
+  await new Promise((r) => setTimeout(r, 0));
+  checkAborted(opts.signal);
+  for (let f = 0; f < session.frameCount; f += 1) {
+    session.encodeFrame(f);
+    if ((f + 1) % step === 0 && f + 1 < session.frameCount) {
+      await new Promise((r) => setTimeout(r, 0));
+      checkAborted(opts.signal);
+    }
+  }
+  return session.finalize();
 }
 
 // --- browser-only helpers (never called in pure Node tests) ---
@@ -869,7 +914,7 @@ export async function renderRoleCardGif({
   checkAborted(signal);
   await new Promise((r) => setTimeout(r, 0));
   checkAborted(signal);
-  const bytes = encodeGif({
+  const bytes = await encodeGifAsync({
     width: NATIVE_W,
     height: NATIVE_H,
     frames,
@@ -877,6 +922,7 @@ export async function renderRoleCardGif({
     loop: 0,
     priorityMask,
     signal,
+    maxBytes: MAX_SHARE_GIF_BYTES,
   });
   checkAborted(signal);
   const blob = typeof Blob !== 'undefined' ? new Blob([bytes], { type: 'image/gif' }) : null;
@@ -968,7 +1014,7 @@ export async function rasterizeSvgFramesToGif({
   await new Promise((r) => setTimeout(r, 0));
   checkAborted(signal);
 
-  const bytes = encodeGif({
+  const bytes = await encodeGifAsync({
     width: outW,
     height: outH,
     frames,
@@ -976,6 +1022,8 @@ export async function rasterizeSvgFramesToGif({
     defaultDelayCs: stepDelayCs,
     loop: 0,
     dither,
+    signal,
+    maxBytes: MAX_SHARE_GIF_BYTES,
   });
   if (bytes.byteLength > MAX_SHARE_GIF_BYTES) {
     const err = new Error(`GIF size (${bytes.byteLength} bytes) exceeds 12 MB limit`);

@@ -312,7 +312,8 @@ export function fetchUpdateBuffer(
     };
     const req = https.get(parsed, { headers, timeout: timeoutMs }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
-        res.resume();
+        if (typeof res.destroy === 'function') res.destroy();
+        else if (typeof res.resume === 'function') res.resume();
         const remaining = Math.max(1000, deadline - Date.now());
         let next;
         try {
@@ -328,7 +329,8 @@ export function fetchUpdateBuffer(
         return;
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        res.resume();
+        if (typeof res.destroy === 'function') res.destroy();
+        else if (typeof res.resume === 'function') res.resume();
         finish(new Error(`HTTP ${res.statusCode}`));
         return;
       }

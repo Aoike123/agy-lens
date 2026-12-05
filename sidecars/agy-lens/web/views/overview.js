@@ -501,6 +501,10 @@ export function createOverviewController({
     try {
       const data = await getJson('/api/report', { conversationId: activeId, workspace: activeWs });
       if (mySeq !== reqSeq) return;
+      if (getConversationId() !== activeId || getWorkspace() !== activeWs) {
+        pendingRefresh = { force: Boolean(pendingRefresh && pendingRefresh.force) };
+        return;
+      }
       if (data.error === 'no-conversation') return showMessage('noConversation');
       if (data.error === 'no-database') return showMessage('noDatabase');
       if (data.error) return showMessage('readFailed', data.message || data.error);

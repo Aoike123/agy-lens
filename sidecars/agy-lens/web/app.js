@@ -33,6 +33,7 @@ const UPDATE_MANUAL_FORCE_COOLDOWN_MS = 60 * 1000;
 const UPDATE_RELOAD_POLL_MS = 600;
 const UPDATE_RELOAD_MAX_ATTEMPTS = 25;
 const UPDATE_PROGRESS_POLL_MS = 180;
+const WORKSPACE_INIT_TIMEOUT_MS = 3000;
 
 let t = null;
 let tab = 'overview';
@@ -161,7 +162,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     async function pollUpdateProgressOnce() {
-      if (updateState !== 'installing' || updateProgressInFlight) return;
+      if (updateState !== 'installing' || updateProgressInFlight || document.hidden) return;
       updateProgressInFlight = true;
       try {
         const res = await getJson('/api/update/progress');
@@ -469,11 +470,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         if (history) {
           history.syncFromQuota();
-          if (namesChanged && history.loader.data) history.paint();
+          if (namesChanged && history.loader.data && tab === 'history') history.paint();
         }
         if (overview) {
           overview.syncWeekly();
-          if (namesChanged && overview.getReport()) overview.paint();
+          if (namesChanged && overview.getReport() && tab === 'overview') overview.paint();
         }
       },
       onWakeComplete: () => {
@@ -548,6 +549,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         overview.refresh();
       } else if (tab === 'quota') {
         quota.loader.open();
+        if (typeof quota.onVisible === 'function') quota.onVisible();
         ensureHistoryForQuota(false);
       } else {
         history.loader.open();
@@ -569,12 +571,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function autoRefreshActive() {
       if (document.hidden) return;
-      if (tab === 'quota' && quota.loader.data) {
-        quota.loader.load({ refresh: false, silent: true });
-        ensureHistoryForQuota(false);
-      } else if (tab === 'history' && history.loader.data) {
-        history.loader.load({ refresh: false, silent: true });
-        ensureQuotaForHistory(false);
+      if (tab === 'quota') {
+        if (quota.loader.data) {
+          quota.loader.load({ refresh: false, silent: true });
+          ensureHistoryForQuota(false);
+        } else if (quota.loader.error) {
+          quota.loader.load({ refresh: false, silent: false });
+          ensureHistoryForQuota(false);
+        }
+      } else if (tab === 'history') {
+        if (history.loader.data) {
+          history.loader.load({ refresh: false, silent: true });
+          ensureQuotaForHistory(false);
+        } else if (history.loader.error) {
+          history.loader.load({ refresh: false, silent: false });
+          ensureQuotaForHistory(false);
+        }
       }
     }
 
@@ -586,10 +598,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (tab === 'overview') { overview.refresh(); return; }
       if (tab === 'quota') {
         quota.tickCountdowns();
+        if (typeof quota.onVisible === 'function') quota.onVisible();
         if (quota.loader.data && Date.now() - quota.loader.loadedAt > QUOTA_STALE_MS) quota.loader.load({ refresh: false, silent: true });
+        else if (!quota.loader.data && quota.loader.error) quota.loader.load({ refresh: false, silent: false });
         ensureHistoryForQuota(false);
       } else if (tab === 'history') {
         if (history.loader.data && Date.now() - history.loader.loadedAt > HISTORY_STALE_MS) history.loader.load({ refresh: false, silent: true });
+        else if (!history.loader.data && history.loader.error) history.loader.load({ refresh: false, silent: false });
         ensureQuotaForHistory(false);
       }
     }
@@ -750,12 +765,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     async function start() {
       applyStatic();
       if (window.sidecar && window.sidecar.getWorkspaceUris) {
-        try {
-          const uris = await window.sidecar.getWorkspaceUris();
-          workspace = (uris && uris[0]) || '';
-        } catch { /* no workspace */ }
+        let workspaceChangedByEvent = false;
         if (window.sidecar.onWorkspaceChange) {
           window.sidecar.onWorkspaceChange((next) => {
+            workspaceChangedByEvent = true;
             const w = (next && next[0]) || '';
             if (w !== workspace) {
               workspace = w;
@@ -764,6 +777,31 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             }
           });
         }
+        try {
+          const wsPromise = Promise.resolve(window.sidecar.getWorkspaceUris());
+          let timedOut = false;
+          let wsTimer = null;
+          const uris = await Promise.race([
+            wsPromise,
+            new Promise((resolve) => {
+              wsTimer = setTimeout(() => { timedOut = true; resolve(null); }, WORKSPACE_INIT_TIMEOUT_MS);
+            }),
+          ]);
+          if (wsTimer !== null) clearTimeout(wsTimer);
+          if (!timedOut) {
+            if (!workspaceChangedByEvent) workspace = (uris && uris[0]) || '';
+          } else {
+            wsPromise.then((lateUris) => {
+              if (workspaceChangedByEvent) return;
+              const lateWs = (lateUris && lateUris[0]) || '';
+              if (lateWs !== workspace) {
+                workspace = lateWs;
+                overview.resetCache();
+                overview.refresh();
+              }
+            }, () => {});
+          }
+        } catch { /* no workspace */ }
       }
       setTab(tab);
       booted = true;

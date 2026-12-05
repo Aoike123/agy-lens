@@ -1128,11 +1128,16 @@ export function createQuotaController({
   onDataChange,
   onWakeComplete = null,
 }) {
+  const isDocHidden = () => typeof document !== 'undefined' && Boolean(document.hidden);
   const resetFired = new Set();
   let resetTimer = null;
+  let resetPendingOnVisible = false;
   let wakeState = null;
   let wakeLoading = false;
   let wakePollTimer = null;
+  let wakePollPaused = false;
+  let wakeFailCount = 0;
+  const MAX_WAKE_POLL_FAILS = 6;
   let wakeRev = 0;
   let wakeResyncNeeded = false;
   const wakeToggleBusy = new Set();
@@ -1158,16 +1163,36 @@ export function createQuotaController({
     return Object.values(pools).some((x) => x && x.in_flight);
   }
 
-  function scheduleWakePoll() {
+  function scheduleWakePoll(delayMs = 2500) {
+    if (isDocHidden()) {
+      wakePollPaused = true;
+      return;
+    }
     if (wakePollTimer) return;
+    wakePollPaused = false;
     wakePollTimer = setTimeout(() => {
       wakePollTimer = null;
+      if (isDocHidden()) {
+        wakePollPaused = true;
+        return;
+      }
       loadWakeState();
-    }, 2500);
+    }, delayMs);
+  }
+
+  function scheduleWakeRetry() {
+    wakeFailCount += 1;
+    if (wakeFailCount <= MAX_WAKE_POLL_FAILS) {
+      scheduleWakePoll(Math.min(15000, 2500 * (2 ** (wakeFailCount - 1))));
+    }
   }
 
   async function loadWakeState() {
     if (!getJson || wakeLoading || !loader.data || loader.data.error) return;
+    if (isDocHidden()) {
+      wakePollPaused = true;
+      return;
+    }
     wakeLoading = true;
     wakeResyncNeeded = false;
     const myRev = wakeRev;
@@ -1178,7 +1203,12 @@ export function createQuotaController({
         wakeResyncNeeded = true;
         return;
       }
-      if (!res || typeof res !== 'object' || res.error || !res.pools) return;
+      if (!res || typeof res !== 'object' || res.error || !res.pools) {
+        if (prevInFlight) scheduleWakeRetry();
+        return;
+      }
+      wakeFailCount = 0;
+      wakePollPaused = false;
       const changed = JSON.stringify(res) !== JSON.stringify(wakeState);
       wakeState = res;
       const nowInFlight = hasAnyWakeInFlight(wakeState);
@@ -1189,7 +1219,9 @@ export function createQuotaController({
       } else if (changed && loader.data && !loader.data.error) {
         paint();
       }
-    } catch { /* wake endpoint optional in mock/static environments */ }
+    } catch {
+      if (prevInFlight) scheduleWakeRetry();
+    }
     finally {
       wakeLoading = false;
       if (wakeResyncNeeded && wakeToggleBusy.size === 0) {
@@ -1229,7 +1261,10 @@ export function createQuotaController({
       paint();
       if (wakeToggleBusy.size === 0) {
         if (wakeLoading) wakeResyncNeeded = true;
-        else loadWakeState();
+        else {
+          if (wakePollTimer) { clearTimeout(wakePollTimer); wakePollTimer = null; }
+          loadWakeState();
+        }
       }
     }
   }
@@ -1459,7 +1494,7 @@ export function createQuotaController({
     onBusyChange,
     paint: () => {
       paint();
-      loadWakeState();
+      if (!wakePollTimer) loadWakeState();
       if (onDataChange) onDataChange();
     },
     keyOf: quotaKey,
@@ -1467,10 +1502,14 @@ export function createQuotaController({
       const t = getT();
       const lang = getLang();
       setMeta('quota', quotaMetaHtml(d, { t, lang }), d && d.fetched_at ? t('fetchedAt', fmtTime(d.fetched_at, true, lang)) : '');
+      if (hasAnyWakeInFlight(wakeState) && !wakePollTimer && !wakeLoading) {
+        if (isDocHidden()) wakePollPaused = true;
+        else loadWakeState();
+      }
     },
     onSilent: () => {
       paint();
-      loadWakeState();
+      if (!wakePollTimer) loadWakeState();
       if (onDataChange) onDataChange();
     },
   });
@@ -1479,12 +1518,17 @@ export function createQuotaController({
     if (resetTimer) return;
     resetTimer = setTimeout(() => {
       resetTimer = null;
-      if (getTab() === 'quota' && !document.hidden) loader.load({ refresh: true, silent: true });
+      if (getTab() === 'quota' && !isDocHidden()) {
+        resetPendingOnVisible = false;
+        loader.load({ refresh: true, silent: true });
+      } else {
+        resetPendingOnVisible = true;
+      }
     }, RESET_RETRY_MS);
   }
 
   function tickCountdowns() {
-    if (getTab() !== 'quota' || document.hidden) return;
+    if (getTab() !== 'quota' || isDocHidden()) return;
     const now = Date.now();
     const t = getT();
     const lang = getLang();
@@ -1495,15 +1539,28 @@ export function createQuotaController({
       const d = parseDate(iso);
       if (d && d.getTime() <= now && !resetFired.has(iso)) {
         resetFired.add(iso);
+        if (resetFired.size > 32) resetFired.delete(resetFired.keys().next().value);
         scheduleResetRefresh();
       }
     });
+  }
+
+  function onVisible() {
+    if (isDocHidden()) return;
+    if ((wakePollPaused || hasAnyWakeInFlight(wakeState)) && !wakePollTimer && !wakeLoading) {
+      loadWakeState();
+    }
+    if (resetPendingOnVisible && getTab() === 'quota') {
+      resetPendingOnVisible = false;
+      loader.load({ refresh: true, silent: true });
+    }
   }
 
   return {
     loader,
     paint,
     tickCountdowns,
+    onVisible,
     getCycleScale: () => cycleScale,
     setCycleScale,
     getCyclePeriod: () => cyclePeriod,

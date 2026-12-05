@@ -154,7 +154,12 @@ export function writeModelCatalog(catalogPathOrModelsResp, modelsRespOrStatusRes
   try {
     const catalog = buildModelCatalog(modelsResp, statusResp, poolOverrides);
     if (Object.keys(catalog).length) {
-      writeJsonAtomic(catalogPath, catalog);
+      catalogPath = expandHome(catalogPath);
+      const nextJson = JSON.stringify(catalog);
+      let previousJson;
+      try { previousJson = JSON.stringify(JSON.parse(readFileSync(catalogPath, 'utf8'))); }
+      catch { /* missing or unreadable catalog */ }
+      if (previousJson !== nextJson) writeJsonAtomic(catalogPath, catalog);
       return catalog;
     }
   } catch (err) {

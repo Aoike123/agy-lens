@@ -20,6 +20,7 @@ import {
   cmpCode,
   defaultGeminiDir,
   expandHome,
+  fileStamp,
   formatLocalIso,
   localDateKey,
   openReadOnlyDb,
@@ -372,6 +373,42 @@ function loadProjectNames(roots) {
   return names;
 }
 
+const summaryDbPath = (root) => join(dirname(resolve(expandHome(root))), 'conversation_summaries.db');
+const parentTableQuery = 'SELECT conversation_id, parent_id FROM conversation_parents';
+
+function readParentRows(conn, parents, query) {
+  try {
+    for (const row of conn.prepare(query).iterate()) {
+      const id = row.conversation_id ? String(row.conversation_id) : '';
+      const pid = row.parent_id ? String(row.parent_id).trim() : '';
+      if (id && pid && pid !== id && !parents.has(id)) parents.set(id, pid);
+    }
+    return true;
+  } catch (err) {
+    // An absent optional table or column is a complete result for this schema.
+    return /no such (?:table|column)\b/i.test(err?.message);
+  }
+}
+
+async function loadParentLinks(roots) {
+  const parents = new Map();
+  let incomplete = false;
+  for (const path of new Set(roots.map(([root]) => summaryDbPath(root)))) {
+    try {
+      if (!statSync(path, { throwIfNoEntry: false })) continue;
+      const conn = await openReadOnlyDb(path);
+      try {
+        const summariesRead = readParentRows(conn, parents, "SELECT conversation_id, parent_conversation_id AS parent_id FROM conversation_summaries WHERE parent_conversation_id != ''");
+        const parentsRead = readParentRows(conn, parents, parentTableQuery);
+        if (!summariesRead || !parentsRead) incomplete = true;
+      } finally {
+        conn.close();
+      }
+    } catch { incomplete = true; }
+  }
+  return { parents, incomplete };
+}
+
 export async function loadTitles(roots) {
   const titles = new Map();
   const agents = new Map();
@@ -382,7 +419,7 @@ export async function loadTitles(roots) {
   const rawProjRows = []; // { id, pid, firstWs, ftsName }
   const seen = new Set();
   for (const [root] of roots) {
-    const p = join(dirname(resolve(expandHome(root))), 'conversation_summaries.db');
+    const p = summaryDbPath(root);
     let st;
     try { st = statSync(p); } catch { continue; }
     if (!st.isFile()) continue;
@@ -437,13 +474,7 @@ export async function loadTitles(roots) {
           if (rawPid || firstWs) rawProjRows.push({ id, pid: rawPid, firstWs, ftsName });
         }
         // Newer builds also keep links in a dedicated table.
-        try {
-          for (const row of conn.prepare('SELECT conversation_id, parent_id FROM conversation_parents').iterate()) {
-            const id = row.conversation_id ? String(row.conversation_id) : '';
-            const pid = row.parent_id ? String(row.parent_id).trim() : '';
-            if (id && pid && pid !== id && !parents.has(id)) parents.set(id, pid);
-          }
-        } catch { /* table absent */ }
+        readParentRows(conn, parents, parentTableQuery);
       } finally {
         conn.close();
       }
@@ -470,29 +501,22 @@ export async function loadTitles(roots) {
 }
 
 const isSafeConversationId = (id) => typeof id === 'string' && /^[a-z0-9_-]+$/i.test(id);
+const subagentIndexes = new Map();
+const MAX_SUBAGENT_INDEXES = 8;
 
-/**
- * Live subagent database paths plus archived subagent entries (when a subagent
- * DB was deleted from disk) and known model enum mappings below `conversationId`.
- */
-export async function findSubagentSources(roots, conversationId, cachePath = null) {
-  if (!isSafeConversationId(conversationId)) return { dbPaths: [], archivedEntries: [], enums: {} };
-  const [, , summaryParents] = await loadTitles(roots);
-  const parents = new Map(summaryParents);
-  const { dbs: cachedDbs, enums: cachedEnums } = cachePath ? loadCacheFile(cachePath) : { dbs: {}, enums: {} };
-  const mergedEnums = Object.create(null);
-  if (cachedEnums && typeof cachedEnums === 'object') {
-    for (const [k, v] of Object.entries(cachedEnums)) {
-      if (typeof v === 'string' && v && !v.startsWith(ENUM_PREFIX)) mergedEnums[k] = v;
-    }
+async function buildSubagentIndex(roots, rootSet, cachePath, stamp) {
+  const { parents, incomplete: parentsIncomplete } = await loadParentLinks(roots);
+  const { dbs: cachedDbs, enums: cachedEnums, incomplete: cacheIncomplete } = loadCacheFile(cachePath);
+  const enums = Object.create(null);
+  for (const [k, v] of Object.entries(cachedEnums)) {
+    if (typeof v === 'string' && v && !v.startsWith(ENUM_PREFIX)) enums[k] = v;
   }
-  const rootSet = new Set(roots.map(([rawRoot]) => normKey(resolve(expandHome(rawRoot)))));
   const archivedById = new Map();
-  for (const [key, entry] of Object.entries(cachedDbs || {})) {
+  for (const [key, entry] of Object.entries(cachedDbs)) {
     if (!entry || typeof entry !== 'object') continue;
     if (entry.enums && typeof entry.enums === 'object') {
       for (const [k, v] of Object.entries(entry.enums)) {
-        if (typeof v === 'string' && v && !v.startsWith(ENUM_PREFIX)) mergedEnums[k] = v;
+        if (typeof v === 'string' && v && !v.startsWith(ENUM_PREFIX)) enums[k] = v;
       }
     }
     if (!rootSet.has(normKey(dirname(key)))) continue;
@@ -502,7 +526,7 @@ export async function findSubagentSources(roots, conversationId, cachePath = nul
     if (typeof entry.parent === 'string' && entry.parent && entry.parent !== stem && !parents.has(stem)) {
       parents.set(stem, entry.parent);
     }
-    if (Array.isArray(entry.calls) && entry.calls.length && !existsSync(key)) {
+    if (Array.isArray(entry.calls) && entry.calls.length) {
       const prev = archivedById.get(stem);
       if (!prev || rowCalls(entry) > rowCalls(prev)) archivedById.set(stem, entry);
     }
@@ -513,17 +537,48 @@ export async function findSubagentSources(roots, conversationId, cachePath = nul
     if (!kids.has(pid)) kids.set(pid, []);
     kids.get(pid).push(id);
   }
+  // Only descendants can need a cached fallback if their live DB disappears.
+  for (const id of archivedById.keys()) if (!parents.has(id)) archivedById.delete(id);
+  return { stamp, kids, enums, archivedById, incomplete: parentsIncomplete || Boolean(cacheIncomplete) };
+}
+
+/**
+ * Live subagent database paths plus archived subagent entries (when a subagent
+ * DB was deleted from disk) and known model enum mappings below `conversationId`.
+ */
+export async function findSubagentSources(roots, conversationId, cachePath = null) {
+  if (!isSafeConversationId(conversationId)) return { dbPaths: [], archivedEntries: [], enums: {}, sourceStamp: '', incomplete: false };
+  const dirs = roots.map(([root]) => resolve(expandHome(root)));
+  const cacheFile = cachePath ? resolve(expandHome(cachePath)) : null;
+  const rootKeys = dirs.map(normKey);
+  const indexKey = JSON.stringify([rootKeys, cacheFile && normKey(cacheFile)]);
+  const stamps = [];
+  for (const db of new Set(dirs.map(summaryDbPath))) {
+    stamps.push(fileStamp(db, 'missing'), fileStamp(`${db}-wal`, 'missing'));
+  }
+  stamps.push(cacheFile ? fileStamp(cacheFile, 'missing') : 'missing');
+  const stamp = stamps.join('|');
+  let index = subagentIndexes.get(indexKey);
+  if (index?.stamp !== stamp) {
+    index = await buildSubagentIndex(roots, new Set(rootKeys), cacheFile, stamp);
+  }
+  if (!index.incomplete) {
+    subagentIndexes.delete(indexKey);
+    subagentIndexes.set(indexKey, index);
+    if (subagentIndexes.size > MAX_SUBAGENT_INDEXES) subagentIndexes.delete(subagentIndexes.keys().next().value);
+  }
+
+  const { kids, enums, archivedById } = index;
   const dbPaths = [];
   const archivedEntries = [];
   const seen = new Set([conversationId]);
   const queue = [...(kids.get(conversationId) || [])];
-  while (queue.length) {
-    const id = queue.shift();
+  for (const id of queue) {
     if (seen.has(id)) continue;
     seen.add(id);
     let foundLive = false;
-    for (const [root] of roots) {
-      const p = join(resolve(expandHome(root)), `${id}.db`);
+    for (const dir of dirs) {
+      const p = join(dir, `${id}.db`);
       if (existsSync(p)) {
         dbPaths.push(p);
         foundLive = true;
@@ -533,9 +588,9 @@ export async function findSubagentSources(roots, conversationId, cachePath = nul
     if (!foundLive && archivedById.has(id)) {
       archivedEntries.push(archivedById.get(id));
     }
-    queue.push(...(kids.get(id) || []));
+    for (const child of kids.get(id) || []) queue.push(child);
   }
-  return { dbPaths, archivedEntries, enums: mergedEnums };
+  return { dbPaths, archivedEntries, enums, sourceStamp: stamp, incomplete: index.incomplete };
 }
 
 /**
@@ -558,27 +613,34 @@ const isValidLedger = (data) => isRecord(data) && data.version === 1 && isRecord
 const isValidSnapshots = (data) => isRecord(data) && data.version === 1 && isRecord(data.pools)
   && Object.values(data.pools).every((pool) => isRecord(pool) && Object.values(pool).every(isRecord));
 
-// Returns { dbs, legacy, enums }: `legacy` records which legacy cache files were imported.
+// currentVersion is true only when an existing, usable cache already has this schema.
 export function loadCacheFile(cachePath) {
-  if (!cachePath) return { dbs: {}, legacy: {}, enums: {} };
+  const empty = { dbs: {}, legacy: {}, enums: {}, currentVersion: false, incomplete: false };
+  if (!cachePath) return empty;
   const target = expandHome(cachePath);
+  let contents;
   try {
-    const data = JSON.parse(readFileSync(target, 'utf8'));
-    if (data && typeof data === 'object' && READABLE_CACHE_VERSIONS.has(data.version) && data.dbs && typeof data.dbs === 'object' && !Array.isArray(data.dbs)) {
-      const legacy = data.legacy && typeof data.legacy === 'object' && !Array.isArray(data.legacy) ? data.legacy : {};
-      const enums = data.enums && typeof data.enums === 'object' && !Array.isArray(data.enums) ? data.enums : {};
-      if (data.version === CACHE_VERSION) return { dbs: data.dbs, legacy, enums };
+    contents = readFileSync(target, 'utf8');
+  } catch (err) {
+    return { ...empty, incomplete: err?.code !== 'ENOENT' };
+  }
+  try {
+    const data = JSON.parse(contents);
+    if (isRecord(data) && READABLE_CACHE_VERSIONS.has(data.version) && isRecord(data.dbs)) {
+      const legacy = isRecord(data.legacy) ? data.legacy : {};
+      const enums = isRecord(data.enums) ? data.enums : {};
+      if (data.version === CACHE_VERSION) return { dbs: data.dbs, legacy, enums, currentVersion: true, incomplete: false };
       const out = Object.create(null);
       for (const [k, v] of Object.entries(data.dbs)) {
         if (v && typeof v === 'object') out[k] = { ...v, stale: true };
       }
-      return { dbs: out, legacy: {}, enums };
+      return { dbs: out, legacy: {}, enums, currentVersion: false, incomplete: false };
     }
   } catch (err) {
-    if (!(err instanceof SyntaxError)) return { dbs: {}, legacy: {}, enums: {} };
+    if (!(err instanceof SyntaxError)) return empty;
   }
   quarantineCorruptFile(target);
-  return { dbs: {}, legacy: {}, enums: {} };
+  return empty;
 }
 
 export function loadCache(cachePath) {
@@ -599,11 +661,21 @@ const rowCalls = (entry) => {
 
 const rowTokens = (entry) => entry.calls.reduce((sum, r) => isCallRow(r) ? sum + r[2] + r[3] + r[4] + r[5] : sum, 0);
 const archiveMetadata = ['parent', 'agent', 'project_id', 'project_name', 'first_input', 'title', 'label'];
+const cacheMetadata = ['title', 'parent', 'agent', 'project_id', 'project_name', 'archived'];
+
+function archivedUsageChanged(previous, entry) {
+  if (previous?.bucket_sec !== entry.bucket_sec || !Array.isArray(previous?.calls)) return true;
+  if (previous.calls === entry.calls) return false;
+  return previous.calls.length !== entry.calls.length
+    || rowCalls(previous) !== rowCalls(entry)
+    || rowTokens(previous) !== rowTokens(entry)
+    || JSON.stringify(entry.calls) !== JSON.stringify(previous.calls);
+}
 
 // Keep the most complete usage and fill missing metadata even from a smaller scan.
 function mergeArchive(previous, candidate) {
   if (!Array.isArray(previous?.calls)) return candidate;
-  if (previous === candidate) return previous;
+  if (previous === candidate || !Array.isArray(candidate?.calls)) return previous;
   const delta = rowCalls(candidate) - rowCalls(previous);
   const tokenDelta = delta === 0 ? rowTokens(candidate) - rowTokens(previous) : 0;
   const betterUsage = delta > 0 || (delta === 0 && tokenDelta > 0);
@@ -1213,7 +1285,7 @@ function histogramOf(minutes) {
   return counts;
 }
 
-function cycleCalendarDays(cy, metadata, now, cal) {
+function cycleCalendarDays(cy, metadata, firstDayMs, nowMs, cal) {
   const days = new Map();
   const base = cy.segment_baseline_usd;
   function touch(date, start, end) {
@@ -1223,8 +1295,8 @@ function cycleCalendarDays(cy, metadata, now, cal) {
     day.end = Math.max(day.end, end);
     return day;
   }
-  const start = Date.parse(cy.cycle_start || cy.first_seen_at);
-  const end = Math.min(+now, Date.parse(cy.ended_at || cy.reset_time));
+  const start = Math.max(firstDayMs, Date.parse(cy.cycle_start || cy.first_seen_at));
+  const end = Math.min(nowMs, Date.parse(cy.ended_at || cy.reset_time));
   if (end >= start) dayIntervals(start, end, touch);
 
   for (const [i, seg] of cy.segments.entries()) {
@@ -1239,10 +1311,14 @@ function cycleCalendarDays(cy, metadata, now, cal) {
       });
       return pieces.get(date);
     }
-    dayIntervals(a, b, piece);
+    const from = Math.max(firstDayMs, a);
+    const to = Math.min(nowMs, b);
+    if (from <= to) dayIntervals(from, to, piece);
     for (const { qts, model, parts, cost, n } of meta.records) {
-      const date = localDateKey(new Date(qts * 1000));
-      const p = piece(date, qts * 1000, qts * 1000);
+      const at = qts * 1000;
+      if (at < firstDayMs || at > nowMs) continue;
+      const date = localDateKey(new Date(at));
+      const p = piece(date, at, at);
       p.calls += n;
       p.partial ||= cost === null;
       if (parts) {
@@ -1843,7 +1919,9 @@ export async function scan(roots, {
 
   const [customPrices, pricingSource, pricingFetchedAt] = loadPricingFile(pricingFile);
   const catalog = loadModelCatalog(modelCatalogPath);
-  const { dbs: oldCache, legacy: oldLegacy, enums: oldEnums } = loadCacheFile(cachePath);
+  const { dbs: oldCache, legacy: oldLegacy, enums: oldEnums, currentVersion, incomplete: cacheIncomplete } = loadCacheFile(cachePath);
+  let cacheDirty = false;
+  if (cachePath && !currentVersion) cacheDirty = true;
   const newCache = Object.create(null);
   const sources = { desktop: 0, cli: 0 };
   let errors = 0;
@@ -1882,7 +1960,7 @@ export async function scan(roots, {
       let entry;
       if (usable && cached.settlement_times && !cached.stale && sameFp(cached.fp, fp)) {
         st.hits += 1;
-        entry = cached;
+        entry = { ...cached };
       } else {
         st.misses += 1;
         try {
@@ -1892,7 +1970,7 @@ export async function scan(roots, {
           errors += 1;
           // Keep the last good result (e.g. database briefly locked) instead of dropping its usage.
           if (!usable) continue;
-          entry = cached;
+          entry = { ...cached };
         }
       }
       newCache[key] = entry;
@@ -1934,6 +2012,7 @@ export async function scan(roots, {
       if (offerArchived(key, entry)) importedCount += 1;
     }
     legacy[full] = stamp;
+    cacheDirty = true;
   }
 
   for (const [key, selected] of archived.values()) {
@@ -1947,6 +2026,7 @@ export async function scan(roots, {
   }
   const archivedCount = archived.size;
   st.imported = importedCount;
+  if (st.misses > 0 || importedCount > 0 || Object.keys(newCache).length !== Object.keys(oldCache).length) cacheDirty = true;
 
   // Subagent links & project tags (conversation_summaries) are stored on entries
   // too, so a conversation keeps its tree place and project after pruning.
@@ -1982,6 +2062,11 @@ export async function scan(roots, {
       });
     }
     if (typeof entry.parent === 'string' && entry.parent && entry.parent !== stem) parentOf.set(stem, entry.parent);
+    if (!cacheDirty) {
+      const previous = oldCache[key];
+      cacheDirty = !Object.hasOwn(oldCache, key) || cacheMetadata.some((field) => entry[field] !== previous?.[field])
+        || (Boolean(entry.archived) && archivedUsageChanged(previous, entry));
+    }
     if (vaultPath) {
       const nk = normKey(key);
       const ledgerKey = ledgerKeys.get(nk) ?? key;
@@ -1994,7 +2079,23 @@ export async function scan(roots, {
       }
     }
   }
-  if (ledgerDirty) writeJsonDurable(vaultPath, ledger);
+  if (ledgerDirty) {
+    const latest = readJsonDurable(vaultPath, isValidLedger)?.data;
+    if (latest) {
+      // Start with the latest disk entries so they win ties in mergeArchive.
+      const merged = Object.create(null);
+      for (const convs of [latest.convs, ledger.convs]) {
+        for (const [key, entry] of Object.entries(convs)) {
+          const nk = normKey(key);
+          const ledgerKey = ledgerKeys.get(nk) ?? key;
+          ledgerKeys.set(nk, ledgerKey);
+          merged[ledgerKey] = mergeArchive(merged[ledgerKey], entry);
+        }
+      }
+      ledger.convs = merged;
+    }
+    writeJsonDurable(vaultPath, ledger);
+  }
   for (const [id, pid] of summaryParents) if (!parentOf.has(id)) parentOf.set(id, pid);
   for (const [id, proj] of summaryProjects) if (!projectOf.has(id)) projectOf.set(id, proj);
 
@@ -2012,7 +2113,11 @@ export async function scan(roots, {
     }
   }
 
-  saveCache(cachePath, newCache, legacy, Object.fromEntries(globalEnums));
+  if (!cacheDirty) {
+    const keys = Object.keys(oldEnums);
+    cacheDirty = globalEnums.size !== keys.length || keys.some((k) => globalEnums.get(k) !== oldEnums[k]);
+  }
+  if (cachePath && cacheDirty && !cacheIncomplete) saveCache(cachePath, newCache, legacy, Object.fromEntries(globalEnums));
 
   const parentIds = new Set(parentOf.values());
   const rootOf = (id) => {
@@ -2028,6 +2133,8 @@ export async function scan(roots, {
   };
 
   const todayKey = localDateKey(now);
+  const firstCalendarDay = calendarDay(now, 1 - Math.max(totalDays, 3650));
+  const firstCalendarKey = localDateKey(firstCalendarDay);
   const nowHour = now.getHours();
   const d7Key = localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6));
   const d30Key = localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29));
@@ -2648,13 +2755,16 @@ export async function scan(roots, {
     const poolSegBaselineRaw = tiers.reduce((res, bucket) => res ?? weightedMedian(bucket), null);
     const poolSegBaseline = poolSegBaselineRaw !== null ? roundN(poolSegBaselineRaw, 2) : null;
     for (const [i, cy] of outList.entries()) {
-      if (cy.frozen && Array.isArray(cy.daily_segments)) continue;
+      if (cy.frozen && Array.isArray(cy.daily_segments)) {
+        cy.daily_segments = cy.daily_segments.filter((day) => day.date >= firstCalendarKey && day.date <= todayKey);
+        continue;
+      }
       const refBase = poolSegBaseline || cy.weekly_value_usd;
       cy.segment_baseline_usd = refBase || null;
       for (const seg of cy.segments) {
         rateBar(seg, refBase);
       }
-      cy.daily_segments = cycleCalendarDays(cy, segResults[i].mergedMeta, now, cal);
+      cy.daily_segments = cycleCalendarDays(cy, segResults[i].mergedMeta, firstCalendarDay.getTime(), now.getTime(), cal);
     }
     if (snapshots && applyCycleSnapshots(snapshots, pk, outList, now.getTime(), pricingSource, true)) snapDirty = true;
     quotaScales[pk] = poolCalendar(outList, poolSegBaseline || outList[0].weekly_value_usd);
