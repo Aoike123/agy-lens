@@ -22,46 +22,93 @@ import { readJsonDurable, writeJsonDurable } from './vault.mjs';
 
 export const LS_METADATA = { ideName: 'antigravity', extensionName: 'antigravity' };
 
-export function lsRequest(method, body) {
+const MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+export function requestLsRpc(service, method, body, { csrfHeader, timeoutMs, unavailableMessage }) {
   const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   if (!addr || !csrf) {
-    const err = new Error('no language server address');
+    const err = new Error(unavailableMessage);
     err.code = 'NO_LS';
     return Promise.reject(err);
   }
   return new Promise((resolve, reject) => {
-    const base = new URL(addr.startsWith('http') ? addr : `http://${addr}`);
+    const authority = addr === '::1' ? '[::1]' : addr;
+    const base = new URL(addr.includes('://') ? addr : `http://${authority}`);
+    const hostname = base.hostname.replace(/^\[|\]$/g, '');
+    if (!['127.0.0.1', '::1', 'localhost'].includes(hostname) && process.env.AGY_LENS_ALLOW_REMOTE_LS !== '1') {
+      throw new Error('Language server address must be loopback');
+    }
+    if (base.protocol !== 'http:' && base.protocol !== 'https:') throw new Error('Invalid language server protocol');
     const data = JSON.stringify(body);
     const transport = base.protocol === 'https:' ? https : http;
+    let settled = false;
+    let ended = false;
+    let timer;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const abort = (err) => {
+      if (settled) return;
+      finish(err);
+      req.destroy();
+    };
     const req = transport.request({
-      hostname: base.hostname,
+      hostname,
       port: base.port,
-      path: `/exa.language_server_pb.LanguageServerService/${method}`,
+      path: `/${service}/${method}`,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
-        'x-codeium-csrf-token': csrf,
+        [csrfHeader]: csrf,
         'Content-Length': Buffer.byteLength(data),
       },
-      timeout: 5000,
+      timeout: timeoutMs,
       rejectUnauthorized: false,
     }, (res) => {
-      let text = '';
-      res.on('data', (chunk) => { text += chunk; });
-      res.on('end', () => {
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(`${method}: HTTP ${res.statusCode}`));
+      const chunks = [];
+      let bytes = 0;
+      res.on('data', (chunk) => {
+        if (settled) return;
+        bytes += Buffer.byteLength(chunk);
+        if (bytes > MAX_RPC_RESPONSE_BYTES) {
+          abort(new Error(`${method}: response too large`));
           return;
         }
-        try { resolve(JSON.parse(text)); } catch (e) { reject(e); }
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+      });
+      res.on('end', () => {
+        ended = true;
+        if (!settled) finish(null, { statusCode: res.statusCode, text: Buffer.concat(chunks, bytes).toString('utf8') });
+      });
+      res.on('aborted', () => abort(new Error(`${method}: response aborted`)));
+      res.on('error', abort);
+      res.on('close', () => {
+        if (!ended) abort(new Error(`${method}: response closed`));
       });
     });
-    req.on('timeout', () => req.destroy(new Error(`${method}: timeout`)));
-    req.on('error', reject);
-    req.end(data);
+    const onTimeout = () => abort(new Error(`${method}: timeout`));
+    timer = setTimeout(onTimeout, timeoutMs);
+    req.on('timeout', onTimeout);
+    req.on('error', finish);
+    req.on('close', () => {
+      if (!settled) finish(new Error(`${method}: request closed`));
+    });
+    try { req.end(data); } catch (err) { abort(err); }
   });
+}
+
+export async function lsRequest(method, body) {
+  const { statusCode, text } = await requestLsRpc('exa.language_server_pb.LanguageServerService', method, body, {
+    csrfHeader: 'x-codeium-csrf-token', timeoutMs: 5000, unavailableMessage: 'no language server address',
+  });
+  if (statusCode < 200 || statusCode >= 300) throw new Error(`${method}: HTTP ${statusCode}`);
+  return JSON.parse(text);
 }
 
 const SECRET_KEY = /token|secret|password|passwd|auth|cookie|session|credential|api_?key|email|csrf/i;
@@ -105,7 +152,8 @@ function toIso(v) {
     // protobuf Timestamp as an object {seconds, nanos}
     const s = Number(v.seconds);
     if (!Number.isFinite(s)) return null;
-    return new Date(s * 1000 + Math.floor((Number(v.nanos) || 0) / 1e6)).toISOString();
+    const d = new Date(s * 1000 + Math.floor((Number(v.nanos) || 0) / 1e6));
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
   if (typeof v === 'number' || /^\d+(\.\d+)?$/.test(String(v))) {
     const n = Number(v);

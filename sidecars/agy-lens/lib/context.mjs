@@ -7,10 +7,11 @@
  * per-session usage.
  */
 
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import {
   POOLS,
   catalogDisplay,
@@ -22,10 +23,11 @@ import {
   modelPool,
   requestBudget,
 } from './catalog.mjs';
-import { DISPLAY_PREFIX, ENUM_PREFIX, parseDb as parseHistoryDb } from './history.mjs';
+import { DISPLAY_PREFIX, ENUM_PREFIX, isCallRow, parseDb as parseHistoryDb } from './history.mjs';
 import {
   Msg,
   cmpCode,
+  containedRealPath,
   defaultGeminiDir,
   encodeVarint,
   expandHome,
@@ -133,11 +135,34 @@ export function findLatestDb(convDir = defaultConversationsDir()) {
   return latest ? latest.fp : null;
 }
 
+const UNC_PATH = /^[\\/]{2}/;
+const PARENT_SEGMENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+
 export function workspacePath(uri) {
-  if (!uri || !String(uri).startsWith('file:')) return '';
-  let p = decodeURIComponent(String(uri).replace(/^file:\/\//, ''));
-  if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
-  return p;
+  if (typeof uri !== 'string' || !uri.startsWith('file:/')) return '';
+  try {
+    if (PARENT_SEGMENT.test(decodeURIComponent(uri))) return '';
+    const url = new URL(uri);
+    if (url.hostname) return '';
+    const path = fileURLToPath(url);
+    return UNC_PATH.test(path) ? '' : path;
+  } catch { return ''; }
+}
+
+function localWorkspaceDir(workspace) {
+  if (typeof workspace !== 'string') return null;
+  const path = workspace.startsWith('file:') ? workspacePath(workspace) : workspace;
+  if (!path || UNC_PATH.test(path) || PARENT_SEGMENT.test(path)) return null;
+  try {
+    const dir = realpathSync(path);
+    if (!UNC_PATH.test(dir) && statSync(dir).isDirectory()) return dir;
+  } catch { /* invalid or inaccessible workspace */ }
+  return null;
+}
+
+export function terminalText(value) {
+  const text = String(value).replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '');
+  return stripVTControlCharacters(text).replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 }
 
 export function fmtTok(n) {
@@ -358,7 +383,7 @@ function isDir(p) {
 }
 
 function isRegularFile(p) {
-  try { return existsSync(p) && !statSync(p).isDirectory(); } catch { return false; }
+  try { return statSync(p).isFile(); } catch { return false; }
 }
 
 export function detectSystemFiles(home, workspace, appDir, geminiDir = null) {
@@ -378,12 +403,19 @@ export function detectSystemFiles(home, workspace, appDir, geminiDir = null) {
       if (isDir(join(gemini, appDir, sub))) found.push(`${disp}/${appDir}/${sub}/`);
     }
   }
-  if (workspace) {
+  const workspaceDir = localWorkspaceDir(workspace);
+  if (workspaceDir) {
+    const add = (name, directory) => {
+      try {
+        containedRealPath(workspaceDir, join(workspaceDir, name), { directory });
+        found.push(directory ? `${name}/` : name);
+      } catch { /* missing or outside the workspace */ }
+    };
     for (const root of ['.agents', '_agents']) {
       for (const sub of ['rules', 'skills', 'agents', 'workflows']) {
-        if (isDir(join(workspace, root, sub))) found.push(`${root}/${sub}/`);
+        add(`${root}/${sub}`, true);
       }
-      if (isRegularFile(join(workspace, root, 'hooks.json'))) found.push(`${root}/hooks.json`);
+      add(`${root}/hooks.json`, false);
     }
   }
   return found.map((p) => [p, 0]);
@@ -661,12 +693,12 @@ export function checkpointView(st) {
   return { count: cks.length, active_number: active.index + 1, active_text: text, historical };
 }
 
-export function renderCheckpoints(st) {
+export function renderCheckpoints(st, formatText = String) {
   const view = checkpointView(st);
   if (view === null) return '';
   const out = [
     `Checkpoints (${view.count}) · /rewind\n`,
-    `└ Checkpoint ${view.active_number} (active, in context): ${view.active_text}\n`,
+    `└ Checkpoint ${view.active_number} (active, in context): ${formatText(view.active_text)}\n`,
   ];
   if (view.historical) {
     out.push(`  ${view.historical} historical checkpoint(s) (summarized, not in context)\n`);
@@ -674,17 +706,17 @@ export function renderCheckpoints(st) {
   return out.join('');
 }
 
-export function renderFileSection(title, subtitle, items) {
+export function renderFileSection(title, subtitle, items, formatText = String) {
   if (!items || !items.length) return '';
   const out = [`\n${title} · ${subtitle}\n`];
   for (const [p, tok] of items) {
-    out.push(tok > 0 ? ` └ ${p}: ${fmtTok(tok)} tokens\n` : ` └ ${p}\n`);
+    out.push(tok > 0 ? ` └ ${formatText(p)}: ${fmtTok(tok)} tokens\n` : ` └ ${formatText(p)}\n`);
   }
   return out.join('');
 }
 
-export function render(st, model, systemFiles, termWidth, color) {
-  const stats = renderStats(st, model);
+export function render(st, model, systemFiles, termWidth, color, formatText = String) {
+  const stats = renderStats(st, formatText(model));
   const gridWidth = Math.max(20, Math.trunc((2 * termWidth) / 5));
   let body;
   if (termWidth >= 70 && termWidth - gridWidth - 6 >= 40) {
@@ -706,12 +738,12 @@ export function render(st, model, systemFiles, termWidth, color) {
   }
 
   const parts = ['└ Context Usage\n', '\n', body];
-  const ck = renderCheckpoints(st);
+  const ck = renderCheckpoints(st, formatText);
   if (ck) parts.push('\n', ck);
-  parts.push(renderFileSection('Knowledge files', '/rules', st.knowledge_files));
-  parts.push(renderFileSection('Artifact files', '/artifact', st.artifact_files));
-  parts.push(renderFileSection('Skill files', '/skill', st.skill_files));
-  parts.push(renderFileSection('System files', 'auto-loaded', systemFiles));
+  parts.push(renderFileSection('Knowledge files', '/rules', st.knowledge_files, formatText));
+  parts.push(renderFileSection('Artifact files', '/artifact', st.artifact_files, formatText));
+  parts.push(renderFileSection('Skill files', '/skill', st.skill_files, formatText));
+  parts.push(renderFileSection('System files', 'auto-loaded', systemFiles, formatText));
   parts.push('\nRelated: /artifact · /skill · /rewind');
   return parts.join('');
 }
@@ -1023,9 +1055,11 @@ async function collectSessionCalls(dbPaths, { pricingFile = null, modelCatalogPa
     }
   }
   for (const entry of archivedSubagents) {
-    if (!entry || !Array.isArray(entry.calls) || !entry.calls.length) continue;
+    if (!Array.isArray(entry?.calls)) continue;
+    const valid = entry.calls.filter(isCallRow);
+    if (!valid.length) continue;
     dbsWithCalls += 1;
-    calls.push(...entry.calls);
+    for (const row of valid) calls.push(row);
     for (const [k, v] of Object.entries(entry.names || {})) if (!(k in names)) names[k] = v;
     for (const [k, v] of Object.entries(entry.enums || {})) {
       if (typeof v === 'string' && v && !v.startsWith(ENUM_PREFIX)) enums.set(String(k), v);
@@ -1220,6 +1254,8 @@ export async function buildReport({
   appDir = 'antigravity',
   geminiDir = null,
   width = 100,
+  color = false,
+  formatText = String,
   modelCatalogPath = null,
   pricingFile = null,
   subagentDbPaths = null,
@@ -1247,8 +1283,7 @@ export async function buildReport({
     : (Number(catEntry.maxTokens) || 0) || contextLimit(gen);
   const st = collectStats(steps, gen, limit);
   const model = catEntry.displayName || modelName(gen);
-  const ws = workspace && String(workspace).startsWith('file:') ? workspacePath(workspace) : (workspace || null);
-  const systemFiles = detectSystemFiles(homedir(), ws, appDir, effectiveGemini);
+  const systemFiles = detectSystemFiles(homedir(), workspace, appDir, effectiveGemini);
   const speed = collectSpeed(await loadGenerations(p), catalog);
   const session = await collectSession(p, { pricingFile, modelCatalogPath, subagentDbPaths, archivedSubagents, enumMap });
 
@@ -1271,7 +1306,7 @@ export async function buildReport({
     heading: statsHeading(st),
     grid_segments: gridSegments(st),
     checkpoint_view: checkpointView(st),
-    text: render(st, model, systemFiles, width, false),
+    text: render(st, model, systemFiles, width, color, formatText),
     model_id: modelId(gen),
     request_budget_tokens: requestBudget(gen),
     used_tokens: st.total,
@@ -1370,10 +1405,9 @@ export async function cliMain(argv) {
     : (Number(catEntry.maxTokens) || 0) || contextLimit(gen);
   const st = collectStats(steps, gen, limit);
   const model = catEntry.displayName || modelName(gen);
-  const ws = workspace && String(workspace).startsWith('file:') ? workspacePath(workspace) : workspace;
   const effectiveGemini = process.env.ANTIGRAVITY_GEMINI_DIR ? defaultGeminiDir() : null;
-  const systemFiles = detectSystemFiles(homedir(), ws, appDir, effectiveGemini);
-  process.stdout.write(`${render(st, model, systemFiles, width, color)}\n`);
+  const systemFiles = detectSystemFiles(homedir(), workspace, appDir, effectiveGemini);
+  process.stdout.write(`${render(st, model, systemFiles, width, color, terminalText)}\n`);
   return 0;
 }
 

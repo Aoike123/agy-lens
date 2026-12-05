@@ -15,7 +15,7 @@ body:
         - Overview (context / output speed / this conversation) 概览
         - Quota 额度
         - History 历史
-        - CLI (npx agy-lens) 终端命令行
+        - CLI (npx github:Aoike123/agy-lens) 终端命令行
         - Install / startup 安装 / 启动
         - Other 其他
     validations:
@@ -35,7 +35,7 @@ body:
     id: plugin-version
     attributes:
       label: Plugin version / 插件版本
-      placeholder: "2.2.0"
+      placeholder: "2.9.1"
     validations:
       required: true
   - type: input
@@ -60,5 +60,5 @@ body:
     id: logs
     attributes:
       label: Error message or output / 错误信息
-      description: e.g. the panel's error text, or redacted `npx agy-lens --json` / `agy-lens --json` output.
+      description: e.g. the panel's error text, or redacted `npx github:Aoike123/agy-lens --json` / `agy-lens --json` output.
       render: text

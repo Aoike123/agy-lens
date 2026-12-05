@@ -84,8 +84,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const params = new URLSearchParams(location.search);
     const conversationId = (window.sidecar && window.sidecar.conversationId) || params.get('conversationId') || '';
     const doFetch = (window.sidecar && window.sidecar.fetch) || fetch;
-    const getJson = (path, query) => fetchJson(path, query, doFetch);
-    const postJson = (path, body) => sendJson(path, body, doFetch);
+    const getJson = (path, query, opts) => fetchJson(path, query, doFetch, opts);
+    const postJson = (path, body, opts) => sendJson(path, body, doFetch, opts);
 
     const $ = (id) => document.getElementById(id);
     const panes = { overview: $('overview'), quota: $('quota'), history: $('history') };
@@ -350,7 +350,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       renderUpdateBanner();
       startUpdateProgressPoll();
       try {
-        const res = await postJson('/api/update/install', targetVer ? { version: targetVer } : {});
+        const res = await postJson('/api/update/install', targetVer ? { version: targetVer } : {}, { timeoutMs: 120000 });
         stopUpdateProgressPoll();
         if (!res || res.error || !res.ok) {
           throw new Error((res && (res.message || res.error)) || 'Update failed');
@@ -434,6 +434,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     overview = createOverviewController({
       pane: panes.overview,
       conversationId,
+      getConversationId: () => (window.sidecar && window.sidecar.conversationId) || conversationId,
       getWorkspace: () => workspace,
       getTab: () => tab,
       getHistoryLoader: () => history && history.loader,
@@ -442,6 +443,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       getT: () => t,
       getLang: () => lang,
       getJson,
+      postJson,
       keepScroll,
       onSpinChange: syncRefreshButton,
     });
@@ -488,6 +490,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       getT: () => t,
       getLang: () => lang,
       getJson,
+      postJson,
       keepScroll,
       setMeta,
       onBusyChange: syncRefreshButton,

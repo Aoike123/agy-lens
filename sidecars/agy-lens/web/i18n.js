@@ -152,7 +152,7 @@ export const I18N = {
     periodQuotaObserved: (p) => `官方实测 ${p}`,
     periodQuotaTailPart: (p) => `周期尾段 ≈${p}`,
     periodQuotaHistPart: (p) => `早期无记录估算 ≈${p}`,
-    periodQuotaUntracked: (usd) => `另含 ${usd} 暂无周期估值的调用`,
+    periodQuotaUntracked: (usd) => `未计入 ${usd} 暂无周期估值的调用`,
     weeklyEstPools: '各池周额度',
     poolShort: { gemini: 'Gemini', claude_gpt: 'Claude / GPT', claude_opus: 'Claude Opus', claude_sonnet: 'Claude Sonnet', other: '其他' },
     poolCompact: { gemini: 'Gemini', claude_gpt: 'Claude/GPT', claude_opus: 'Opus', claude_sonnet: 'Sonnet', other: '其他' },
@@ -544,7 +544,7 @@ export const I18N = {
     usageLevels: 'Usage by level', selfUsage: 'This conversation itself', byModelSelf: 'This conversation itself · by model',
     subagentsUsage: (n) => `Subagents (${n}, all levels)`, inclSubs: (n) => `incl. ${n} ${n === '1' ? 'subagent' : 'subagents'}`,
     subagentOf: (parent) => `in ${parent}`,
-    treeTotal: (n, v) => `${v} with ${n} ${n === '1' ? 'subagent' : 'subagents'}`, moreChildren: (n) => `${n} more ${n === '1' ? 'subagent' : 'subagents'} not listed`,
+    treeTotal: (n, v) => `${v} with ${n} ${n === '1' ? 'subagent' : 'subagents'}`, moreChildren: (n) => `${n} more ${Number(n) === 1 ? 'subagent' : 'subagents'} not listed`,
     summaryTree: (n, subs, tok, calls) => `${n} top-level ${n === '1' ? 'conversation' : 'conversations'} (incl. ${subs} subagents) · ${tok} tok incl. cache · ${calls} ${calls === '1' ? 'call' : 'calls'}`,
     groupByProject: 'By project',
     groupFlat: 'Flat',
@@ -743,7 +743,7 @@ export const I18N = {
 };
 
 export function normalizeLang(lang) {
-  return lang === 'zh' ? 'zh' : 'en';
+  return String(lang || '').trim().toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }
 
 export function localeFor(lang) {

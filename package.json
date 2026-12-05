@@ -34,7 +34,8 @@
     "assets/",
     "plugin.json",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "README.zh-CN.md"
   ],
   "scripts": {
     "build:release": "node scripts/build-release.mjs",

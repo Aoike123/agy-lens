@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { buildModelCatalog, writeModelCatalog } from './lib/catalog.mjs';
 import { buildReport, workspacePath } from './lib/context.mjs';
 import { defaultRoots, findLegacyHistoryCaches, findSubagentSources, scan as scanHistoryNative } from './lib/history.mjs';
-import { defaultDataDir, defaultGeminiDir, fileStamp, hasNodeSqlite } from './lib/pb.mjs';
+import { containedRealPath, defaultDataDir, defaultGeminiDir, fileStamp, hasNodeSqlite } from './lib/pb.mjs';
 import { vaultDir } from './lib/vault.mjs';
 import {
   loadPricingFile,
@@ -131,6 +131,7 @@ export function truthy(v) {
 // --- language server catalog --------------------------------------------------
 
 let catalogFetchedAt = 0;
+let startupCatalogReady = null;
 
 async function refreshCatalog(force = false) {
   if (!force && Date.now() - catalogFetchedAt < CATALOG_TTL_MS && existsSync(CATALOG_PATH)) return;
@@ -219,7 +220,7 @@ async function pricing({ refresh = false, sync = false } = {}) {
       .then((res) => {
         if (res && !res.error) {
           historyCache = null;
-          cache.clear();
+          reportCache.clear();
         }
         return res;
       })
@@ -318,7 +319,7 @@ let historyInFlight = null;
 
 async function scanHistory(quotaCycles = null) {
   mkdirSync(DATA_DIR, { recursive: true });
-  await refreshCatalog(false);
+  await (startupCatalogReady ?? refreshCatalog(false));
   if (!(await hasNodeSqlite())) {
     throw new Error('Node.js built-in SQLite (node:sqlite) is unavailable. Requires Node.js 22.5+.');
   }
@@ -375,7 +376,15 @@ async function history(refresh) {
 
 // --- report cache -------------------------------------------------------------
 
-const cache = new Map(); // conversationId -> { key, report }
+const reportCache = new Map(); // conversationId -> { key, report }
+const MAX_CACHED_REPORTS = 32;
+
+function cacheReport(conversationId, entry) {
+  reportCache.delete(conversationId);
+  reportCache.set(conversationId, entry);
+  if (reportCache.size > MAX_CACHED_REPORTS) reportCache.delete(reportCache.keys().next().value);
+  return entry.report;
+}
 
 async function report(conversationId, workspaceUri) {
   if (!UUID.test(conversationId || '')) {
@@ -384,9 +393,10 @@ async function report(conversationId, workspaceUri) {
   const conversationsDir = join(defaultGeminiDir(), 'antigravity', 'conversations');
   const db = join(conversationsDir, `${conversationId}.db`);
   if (!existsSync(db)) {
+    reportCache.delete(conversationId);
     return { error: 'no-database' };
   }
-  await refreshCatalog();
+  await (startupCatalogReady ?? refreshCatalog());
   const workspace = workspacePath(workspaceUri);
   let subagentDbPaths = [];
   let archivedSubagents = [];
@@ -400,8 +410,8 @@ async function report(conversationId, workspaceUri) {
   const subStamps = subagentDbPaths.map((p) => `${fileStamp(p)}/${fileStamp(`${p}-wal`)}`).join(',');
   const archStamp = archivedSubagents.length ? fileStamp(HISTORY_CACHE_PATH) : '';
   const key = [fileStamp(db), fileStamp(`${db}-wal`), workspace, fileStamp(CATALOG_PATH), fileStamp(PRICING_PATH), subStamps, archStamp].join('|');
-  const cached = cache.get(conversationId);
-  if (cached && cached.key === key) return cached.report;
+  const cached = reportCache.get(conversationId);
+  if (cached && cached.key === key) return cacheReport(conversationId, cached);
 
   if (!(await hasNodeSqlite())) {
     throw new Error('Node.js built-in SQLite (node:sqlite) is unavailable. Requires Node.js 22.5+.');
@@ -419,8 +429,7 @@ async function report(conversationId, workspaceUri) {
     enumMap,
   });
   const result = { ...parsed, updatedAt: new Date().toISOString() };
-  cache.set(conversationId, { key, report: result });
-  return result;
+  return cacheReport(conversationId, { key, report: result });
 }
 
 // --- static assets & server ---------------------------------------------------
@@ -432,7 +441,6 @@ export const NO_CACHE_HEADERS = {
 
 export const STATIC_HEADERS = {
   ...NO_CACHE_HEADERS,
-  'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
 };
@@ -462,7 +470,8 @@ function stripAppModuleType(html) {
 }
 
 export function renderIndexHtml(webDir = WEB_DIR) {
-  const html = stripAppModuleType(readFileSync(join(webDir, 'index.html'), 'utf8'));
+  const indexPath = containedRealPath(webDir, join(webDir, 'index.html'));
+  const html = stripAppModuleType(readFileSync(indexPath, 'utf8'));
   return stampAssetUrls(html, {
     'styles.css': fileStamp(join(webDir, 'styles.css')),
     'app.js': computeWebJsStamp(webDir),
@@ -473,6 +482,7 @@ let webBundleCache = null; // { webDir, stamp, code }
 
 export function getBundledAppJs(webDir = WEB_DIR) {
   const resolvedDir = resolve(webDir);
+  containedRealPath(resolvedDir, join(resolvedDir, 'app.js'));
   const stamp = computeWebJsStamp(resolvedDir);
   if (stamp !== '-' && webBundleCache && webBundleCache.webDir === resolvedDir && webBundleCache.stamp === stamp) {
     return webBundleCache.code;
@@ -525,7 +535,7 @@ if (!truthy(process.env.CONTEXT_PANEL_NO_SERVER)) {
         } else if (routePath === '/app.js') {
           body = getBundledAppJs(WEB_DIR);
         } else {
-          body = readFileSync(absPath, 'utf8');
+          body = readFileSync(containedRealPath(WEB_DIR, absPath), 'utf8');
         }
         return new Response(body, {
           contentType,
@@ -667,9 +677,10 @@ if (!truthy(process.env.CONTEXT_PANEL_NO_SERVER)) {
   }, 'POST');
 
   app.run();
-  refreshCatalog();
+  startupCatalogReady = quota(false)
+    .then((result) => { if (result?.error) return refreshCatalog(); }, () => refreshCatalog())
+    .finally(() => { startupCatalogReady = null; });
   const QUOTA_BG_POLL_MS = 5 * 60 * 1000;
-  quota(false).catch(() => {});
   const quotaBgTimer = setInterval(() => { quota(false).catch(() => {}); }, QUOTA_BG_POLL_MS);
   quotaBgTimer.unref?.();
 }

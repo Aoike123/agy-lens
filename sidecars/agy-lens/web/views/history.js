@@ -734,6 +734,7 @@ export function createHistoryController({
   getT,
   getLang,
   getJson,
+  postJson = null,
   keepScroll,
   setMeta,
   onBusyChange,
@@ -1385,7 +1386,7 @@ export function createHistoryController({
 
   function openShareCard() {
     if (!loader.data || loader.data.error) return;
-    openShareCardModal({ data: loader.data, period, lang: getLang(), t: getT() });
+    openShareCardModal({ data: loader.data, period, lang: getLang(), t: getT(), getJson, postJson });
   }
 
   function refreshShareCard() {

@@ -1473,6 +1473,9 @@ let modalState = {
   motionCache: null,
   caps: null,
   pk: null,
+  getJson: null,
+  postJson: null,
+  exportSeq: 0,
 };
 
 function parseRgbLuminance(bg) {
@@ -1740,22 +1743,42 @@ let assetList = null;
 let assetListPromise = null;
 
 function apiFetch() {
+  if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.fetch === 'function') {
+    return window.sidecar.fetch;
+  }
   return typeof fetch === 'function' ? fetch.bind(globalThis) : null;
+}
+
+function shareGetJson(path, query, opts) {
+  if (typeof modalState.getJson === 'function') return modalState.getJson(path, query, opts);
+  const f = apiFetch();
+  if (!f) return Promise.reject(new Error('fetch unavailable'));
+  return getJson(path, query, f, opts);
+}
+
+function sharePostJson(path, body, opts) {
+  if (typeof modalState.postJson === 'function') return modalState.postJson(path, body, opts);
+  const f = apiFetch();
+  if (!f) return Promise.reject(new Error('fetch unavailable'));
+  return postJson(path, body, f, opts);
 }
 
 function loadAssetList() {
   if (assetList) return Promise.resolve(assetList);
   if (!assetListPromise) {
-    const f = apiFetch();
-    assetListPromise = (f ? getJson('/api/share-asset', { list: '1' }, f) : Promise.reject(new Error('fetch unavailable')))
+    assetListPromise = shareGetJson('/api/share-asset', { list: '1' })
       .then((res) => {
-        assetList = new Set(Array.isArray(res && res.files) ? res.files : []);
+        if (!res || res.error || !Array.isArray(res.files)) {
+          throw new Error((res && res.message) || 'Asset list unavailable');
+        }
+        assetList = new Set(res.files);
+        modalState.assetError = false;
         return assetList;
       })
       .catch(() => {
-        assetList = new Set();
+        assetListPromise = null;
         modalState.assetError = true;
-        return assetList;
+        return new Set();
       });
   }
   return assetListPromise;
@@ -1765,15 +1788,15 @@ function loadAsset(path) {
   if (!path) return Promise.resolve(null);
   if (assetCache.has(path)) return Promise.resolve(assetCache.get(path));
   if (assetPending.has(path)) return assetPending.get(path);
-  const f = apiFetch();
   const p = loadAssetList()
     .then((list) => {
-      if (!list.has(path) || !f) return null;
-      return getJson('/api/share-asset', { path }, f).then((res) => (res && res.data ? `data:${res.mime};base64,${res.data}` : null));
+      if (!list.has(path)) return null;
+      return shareGetJson('/api/share-asset', { path }).then((res) => (res && res.data ? `data:${res.mime};base64,${res.data}` : null));
     })
     .catch(() => null)
     .then((uri) => {
-      assetCache.set(path, uri);
+      if (uri) assetCache.set(path, uri);
+      else if (assetList && !assetList.has(path)) assetCache.set(path, null);
       assetPending.delete(path);
       return uri;
     });
@@ -2579,6 +2602,10 @@ function motionCacheKey(style, fmt) {
     theme: modalState.theme,
     quip: quipText(entry, modalState.lang),
     totals: hist().totals && hist().totals[modalState.period],
+    modelsLen: Array.isArray(hist().by_model) ? hist().by_model.length : 0,
+    dailyLen: Array.isArray(hist().daily) ? hist().daily.length : 0,
+    hourlyLen: Array.isArray(hist().hourly_today) ? hist().hourly_today.length : 0,
+    d7ByPool: hist().d7_by_pool || null,
   });
 }
 
@@ -2717,16 +2744,22 @@ function downloadBlob(blob, filename) {
 function saveProfileSoon() {
   clearTimeout(modalState.pk.saveTimer);
   modalState.pk.saveTimer = setTimeout(() => {
-    const f = apiFetch();
-    if (!f) return;
-    postJson('/api/share-profile', { nickname: modalState.pk.nickname, gender: modalState.pk.gender }, f).catch(() => {});
+    sharePostJson('/api/share-profile', { nickname: modalState.pk.nickname, gender: modalState.pk.gender })
+      .then((res) => {
+        if (res && res.ok === false && modalState.open) {
+          setShareStatus(res.message || tr()('requestFailed'), true);
+        }
+      })
+      .catch((err) => {
+        if (modalState.open) {
+          setShareStatus((err && err.message) || tr()('requestFailed'), true);
+        }
+      });
   }, 500);
 }
 
 function loadShareProfileState() {
-  const f = apiFetch();
-  if (!f) return;
-  getJson('/api/share-profile', {}, f)
+  shareGetJson('/api/share-profile', {})
     .then((res) => {
       if (!res || res.error) return;
       const pk = modalState.pk;
@@ -2745,6 +2778,7 @@ function loadShareProfileState() {
 function switchStyle(next, { focusButton = false } = {}) {
   if (!SHARE_STYLES.includes(next) || next === modalState.style) return;
   abortActiveMotion();
+  modalState.exportSeq = (modalState.exportSeq || 0) + 1;
   modalState.style = next;
   modalState.styleChosen = true;
   modalState.livePhase = 0;
@@ -2786,6 +2820,7 @@ function onShareModalClick(e) {
     const nextTheme = themeBtn.dataset.shareTheme === 'light' ? 'light' : 'dark';
     if (nextTheme !== modalState.theme) {
       abortActiveMotion();
+      modalState.exportSeq = (modalState.exportSeq || 0) + 1;
       modalState.theme = nextTheme;
       modalState.themeChosen = true;
       modalState.gifCache = null;
@@ -2798,6 +2833,7 @@ function onShareModalClick(e) {
     return;
   }
   if (e.target.closest('[data-share-quip]')) {
+    modalState.exportSeq = (modalState.exportSeq || 0) + 1;
     modalState.quipIdx += 1;
     modalState.motionCache = null;
     renderPreview();
@@ -2805,6 +2841,7 @@ function onShareModalClick(e) {
   }
   const genderBtn = e.target.closest('[data-share-gender]');
   if (genderBtn) {
+    modalState.exportSeq = (modalState.exportSeq || 0) + 1;
     modalState.pk.gender = genderBtn.dataset.shareGender === 'female' ? 'female' : 'male';
     modalState.pk.touched = true;
     modalState.gifCache = null;
@@ -2816,25 +2853,43 @@ function onShareModalClick(e) {
   }
   if (e.target.closest('[data-share-svg]')) {
     setSettingsOpen(false, modal);
-    withExportArt().then(() => copyShareCardSvg(currentSvg()))
-      .then(() => setShareStatus(t('shareCopied', 'SVG')))
-      .catch(() => setShareStatus(t('shareCopyFail'), true));
+    const exportSeq = ++modalState.exportSeq;
+    withExportArt()
+      .then(() => {
+        if (!modalState.open || modalState.exportSeq !== exportSeq) return null;
+        return copyShareCardSvg(currentSvg());
+      })
+      .then((copied) => {
+        if (copied !== null && modalState.open && modalState.exportSeq === exportSeq) {
+          setShareStatus(t('shareCopied', 'SVG'));
+        }
+      })
+      .catch(() => {
+        if (modalState.open && modalState.exportSeq === exportSeq) setShareStatus(t('shareCopyFail'), true);
+      });
     return;
   }
   if (e.target.closest('[data-share-png]')) {
+    const exportSeq = ++modalState.exportSeq;
     const ready = neededArt().every((p) => assetCache.has(p));
-    const run = () => copyShareCardPng(currentSvg())
-      .then(() => setShareStatus(t('shareCopied', 'PNG')))
-      .catch((err) => {
-        const isClip = err && (err.code === 'CLIPBOARD_UNAVAILABLE' || err.code === 'CLIPBOARD_DENIED');
-        setShareStatus(t(isClip ? 'shareCopyPngFail' : 'sharePngFail'), true);
-      });
+    const run = () => {
+      if (!modalState.open || modalState.exportSeq !== exportSeq) return Promise.resolve();
+      return copyShareCardPng(currentSvg())
+        .then(() => {
+          if (modalState.open && modalState.exportSeq === exportSeq) setShareStatus(t('shareCopied', 'PNG'));
+        })
+        .catch((err) => {
+          if (!modalState.open || modalState.exportSeq !== exportSeq) return;
+          const isClip = err && (err.code === 'CLIPBOARD_UNAVAILABLE' || err.code === 'CLIPBOARD_DENIED');
+          setShareStatus(t(isClip ? 'shareCopyPngFail' : 'sharePngFail'), true);
+        });
+    };
     if (ready) run();
     else withExportArt().then(run);
     return;
   }
-  const wantMotionSave = Boolean(e.target.closest('[data-share-motion-save], [data-share-gif-save]'));
-  const wantMotionCopy = Boolean(e.target.closest('[data-share-motion-copy], [data-share-gif]'));
+  const wantMotionSave = Boolean(e.target.closest('[data-share-motion-save]'));
+  const wantMotionCopy = Boolean(e.target.closest('[data-share-motion-copy]'));
   if (wantMotionSave || wantMotionCopy) {
     if (modalState.motionBusy || modalState.gifBusy) return;
     const fmt = activeMotionFmt();
@@ -2866,31 +2921,28 @@ function onShareModalClick(e) {
           setShareStatus(fmt === 'gif' ? t('shareGifSaved') : t('shareMotionSaved', fmtLabel));
           return;
         }
-        const f = apiFetch();
-        if (f) {
-          try {
-            const apiRes = await postJson('/api/share-copy-file', {
-              data: res.base64,
-              filename: res.stem || 'agy-lens-share',
-              kind: res.kind,
-            }, f);
-            if (!isCurrentExport()) return;
-            if (apiRes && apiRes.ok) {
-              setShareStatus(fmt === 'gif' ? t('shareGifCopied') : t('shareMotionCopied', fmtLabel));
-              return;
-            }
-          } catch {
-            if (!isCurrentExport()) return;
-            if (res.kind === 'gif') {
-              try {
-                const gifRes = await postJson('/api/share-copy-gif', { data: res.base64, filename: res.stem || 'agy-lens-role' }, f);
-                if (!isCurrentExport()) return;
-                if (gifRes && gifRes.ok) {
-                  setShareStatus(t('shareGifCopied'));
-                  return;
-                }
-              } catch { /* fall back to download below */ }
-            }
+        try {
+          const apiRes = await sharePostJson('/api/share-copy-file', {
+            data: res.base64,
+            filename: res.stem || 'agy-lens-share',
+            kind: res.kind,
+          });
+          if (!isCurrentExport()) return;
+          if (apiRes && apiRes.ok) {
+            setShareStatus(fmt === 'gif' ? t('shareGifCopied') : t('shareMotionCopied', fmtLabel));
+            return;
+          }
+        } catch {
+          if (!isCurrentExport()) return;
+          if (res.kind === 'gif') {
+            try {
+              const gifRes = await sharePostJson('/api/share-copy-gif', { data: res.base64, filename: res.stem || 'agy-lens-role' });
+              if (!isCurrentExport()) return;
+              if (gifRes && gifRes.ok) {
+                setShareStatus(t('shareGifCopied'));
+                return;
+              }
+            } catch { /* fall back to download below */ }
           }
         }
         if (!isCurrentExport()) return;
@@ -3077,7 +3129,7 @@ function ensureShareModal() {
   return modal;
 }
 
-export function openShareCardModal({ data, period = 'd30', lang = 'en', t } = {}) {
+export function openShareCardModal({ data, period = 'd30', lang = 'en', t, getJson: injectedGetJson = null, postJson: injectedPostJson = null } = {}) {
   const prevPk = modalState.pk;
   const prevCaps = modalState.caps;
   const prevFmtByStyle = modalState.motionFmtByStyle || Object.create(null);
@@ -3122,6 +3174,9 @@ export function openShareCardModal({ data, period = 'd30', lang = 'en', t } = {}
     motionSeq: (modalState.motionSeq || 0) + 1,
     motionCache: null,
     caps: prevCaps,
+    getJson: typeof injectedGetJson === 'function' ? injectedGetJson : modalState.getJson,
+    postJson: typeof injectedPostJson === 'function' ? injectedPostJson : modalState.postJson,
+    exportSeq: (modalState.exportSeq || 0) + 1,
     pk: {
       nickname: prevPk ? prevPk.nickname : '',
       gender: prevPk ? prevPk.gender : 'male',
@@ -3176,6 +3231,7 @@ export function refreshShareCardModal({ data, period, lang, t } = {}) {
 export function closeShareCardModal() {
   modalState.open = false;
   modalState.settingsOpen = false;
+  modalState.exportSeq = (modalState.exportSeq || 0) + 1;
   abortActiveMotion();
   stopAmbient();
   stopLiveRaf();

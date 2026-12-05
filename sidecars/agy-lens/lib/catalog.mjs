@@ -8,7 +8,8 @@ import { defaultDataDir, expandHome, writeJsonAtomic } from './pb.mjs';
 export const POOLS = ['gemini', 'claude_gpt', 'other'];
 
 export function isValidPoolSlug(p) {
-  return typeof p === 'string' && /^[a-z0-9_]+$/.test(p);
+  return typeof p === 'string' && /^[a-z0-9_]+$/.test(p)
+    && p !== '__proto__' && p !== 'constructor' && p !== 'prototype';
 }
 
 export const NATIVE_CONTEXT_WINDOWS = [

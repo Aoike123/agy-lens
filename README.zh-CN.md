@@ -37,7 +37,7 @@
 
 ## 安装（30 秒）
 
-只需要 **Antigravity 2.0 桌面应用**。它自带 Node.js 24 和内置的 `node:sqlite`，不用再装任何东西。
+**Antigravity 2.0 桌面应用**自带 Agy Lens 运行所需的 Node.js 24 和内置的 `node:sqlite`。在 macOS 和 Linux 上，`install.sh` 需要 `curl`、`unzip`，以及 `sha256sum` 或 `shasum`。
 
 **Windows（PowerShell）**
 
@@ -50,6 +50,8 @@ irm https://raw.githubusercontent.com/Aoike123/agy-lens/main/scripts/install.ps1
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-lens/main/scripts/install.sh | bash
 ```
+
+两个安装脚本都会用同一发行版的 `SHA256SUMS.txt` 校验 ZIP，并在重装时保留 `sidecars/agy-lens/.data`。脚本会自动移除旧版 `antigravity-pulse` 目录。发现 `desktop-context` 时，脚本会提示你手动禁用或移除它，以免出现重复面板。
 
 然后重启 Antigravity，在 **Customizations → Installed** 中打开 **Agy Lens**，在任意对话右侧边栏打开即可。后续有新版本时面板顶部会出现 **立即更新** 提示条，自动校验 `SHA256SUMS.txt` 并原地原子升级。
 
@@ -72,8 +74,6 @@ agy plugin install https://github.com/Aoike123/agy-lens
 ```bash
 git clone https://github.com/Aoike123/agy-lens.git ~/.gemini/config/plugins/agy-lens
 ```
-
-安装脚本会原子替换文件，并清理旧版本留下的目录，避免出现重复面板。
 
 </details>
 

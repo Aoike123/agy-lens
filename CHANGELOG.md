@@ -284,6 +284,16 @@ Original **Context Usage** panel by Dimitrios Ioannidis
 - Context window and model name from the app's live model catalog, with a built-in fallback table.
 - Zero tokens per refresh; conversation databases opened read-only.
 
+[2.9.1]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.1
+[2.9.0]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.0
+[2.8.8]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.8
+[2.8.7]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.7
+[2.8.6]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.6
+[2.8.5]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.5
+[2.8.4]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.4
+[2.8.3]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.3
+[2.8.2]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.2
+[2.8.1]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.1
 [2.8.0]: https://github.com/Aoike123/agy-lens/releases/tag/v2.8.0
 [2.7.0]: https://github.com/Aoike123/agy-lens/releases/tag/v2.7.0
 [2.6.4]: https://github.com/Aoike123/agy-lens/releases/tag/v2.6.4

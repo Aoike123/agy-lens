@@ -9,6 +9,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -670,11 +671,12 @@ function writeFileAtomicSameDir(destPath, data, seq = 0) {
   throw lastErr;
 }
 
-function rollbackUpdatedFiles(ops) {
-  for (let i = ops.length - 1; i >= 0; i -= 1) {
-    const { dest, backupPath } = ops[i];
+function rollbackUpdatedFiles(rollbackOps) {
+  const failed = [];
+  for (let i = rollbackOps.length - 1; i >= 0; i -= 1) {
+    const { dest, backupPath } = rollbackOps[i];
     try {
-      if (backupPath && existsSync(backupPath)) {
+      if (backupPath) {
         mkdirSync(dirname(dest), { recursive: true });
         copyFileSync(backupPath, dest);
       } else {
@@ -684,8 +686,11 @@ function rollbackUpdatedFiles(ops) {
           if (err?.code !== 'ENOENT') throw err;
         }
       }
-    } catch { /* continue restoring remaining files */ }
+    } catch (err) {
+      failed.push({ dest, error: err.message }); // continue restoring remaining files
+    }
   }
+  return { ok: failed.length === 0, failed };
 }
 
 export async function installReleaseUpdate({
@@ -837,12 +842,16 @@ export async function installReleaseUpdate({
     }
   }
 
-  const obsoleteFiles = collectManagedFiles(resolvedRoot).filter((rel) => !entries.has(rel));
-  const backupDir = join(resolvedDataDir, `.update-backup-${process.pid}-${Date.now()}`);
-  mkdirSync(backupDir, { recursive: true });
+  const pathKey = (rel) => process.platform === 'win32' ? posix.normalize(rel).toLowerCase() : rel;
+  const releasePaths = new Set(Array.from(entries.keys(), pathKey));
+  const obsoleteFiles = collectManagedFiles(resolvedRoot).filter((rel) => !releasePaths.has(pathKey(rel)));
+  mkdirSync(resolvedDataDir, { recursive: true });
+  const backupDir = mkdtempSync(join(resolvedDataDir, `.update-backup-${process.pid}-`));
 
   const writeFn = typeof writeFile === 'function' ? writeFile : writeFileAtomicSameDir;
   const rollbackOps = [];
+  let installed = false;
+  let rollbackResult;
   let seq = 0;
   const filesTotal = plan.length + 1;
   emitProgress({ stage: 'installing', loaded: zipTotal, total: zipTotal, files_done: 0, files_total: filesTotal, pct: 90 });
@@ -888,6 +897,7 @@ export async function installReleaseUpdate({
     backupTarget('plugin.json', manifestDest);
     seq += 1;
     await writeFn(manifestDest, manifestBuf, seq, 'plugin.json');
+    installed = true;
     emitProgress({
       stage: 'restarting',
       loaded: zipTotal,
@@ -897,12 +907,17 @@ export async function installReleaseUpdate({
       pct: 100,
     });
   } catch (err) {
-    rollbackUpdatedFiles(rollbackOps);
+    rollbackResult = rollbackUpdatedFiles(rollbackOps);
+    if (!rollbackResult.ok) {
+      throw new Error(`${err?.message || err}. Rollback failed for ${rollbackResult.failed.length} file(s). Backups kept at ${backupDir}`, { cause: err });
+    }
     throw err;
   } finally {
-    try {
-      rmSync(backupDir, { recursive: true, force: true });
-    } catch { /* best-effort backup cleanup */ }
+    if (installed || rollbackResult?.failed.length === 0) {
+      try {
+        rmSync(backupDir, { recursive: true, force: true });
+      } catch { /* best-effort backup cleanup */ }
+    }
   }
 
   if (updateCachePath) {

@@ -385,7 +385,13 @@ export function fetchHttpsJson(url, timeoutMs = PRICING_TIMEOUT_MS, redirects = 
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
         res.resume();
         const remaining = Math.max(1000, deadline - Date.now());
-        const next = new URL(res.headers.location, parsed).href;
+        let next;
+        try {
+          next = new URL(res.headers.location, parsed).href;
+        } catch (err) {
+          finish(err);
+          return;
+        }
         clearTimeout(timer);
         settled = true;
         fetchHttpsJson(next, remaining, redirects - 1).then(resolve, reject);

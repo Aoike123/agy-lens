@@ -469,12 +469,14 @@ export async function loadTitles(roots) {
   return [titles, agents, parents, projects, projectNames];
 }
 
+const isSafeConversationId = (id) => typeof id === 'string' && /^[a-z0-9_-]+$/i.test(id);
+
 /**
  * Live subagent database paths plus archived subagent entries (when a subagent
  * DB was deleted from disk) and known model enum mappings below `conversationId`.
  */
 export async function findSubagentSources(roots, conversationId, cachePath = null) {
-  if (!conversationId) return { dbPaths: [], archivedEntries: [], enums: {} };
+  if (!isSafeConversationId(conversationId)) return { dbPaths: [], archivedEntries: [], enums: {} };
   const [, , summaryParents] = await loadTitles(roots);
   const parents = new Map(summaryParents);
   const { dbs: cachedDbs, enums: cachedEnums } = cachePath ? loadCacheFile(cachePath) : { dbs: {}, enums: {} };
@@ -496,6 +498,7 @@ export async function findSubagentSources(roots, conversationId, cachePath = nul
     if (!rootSet.has(normKey(dirname(key)))) continue;
     const base = basename(key);
     const stem = base.endsWith('.db') ? base.slice(0, -3) : base;
+    if (!isSafeConversationId(stem)) continue;
     if (typeof entry.parent === 'string' && entry.parent && entry.parent !== stem && !parents.has(stem)) {
       parents.set(stem, entry.parent);
     }
@@ -506,6 +509,7 @@ export async function findSubagentSources(roots, conversationId, cachePath = nul
   }
   const kids = new Map();
   for (const [id, pid] of parents) {
+    if (!isSafeConversationId(id) || !isSafeConversationId(pid)) continue;
     if (!kids.has(pid)) kids.set(pid, []);
     kids.get(pid).push(id);
   }
@@ -581,16 +585,19 @@ export function loadCache(cachePath) {
   return loadCacheFile(cachePath).dbs;
 }
 
-const isCallRow = (r) => Array.isArray(r) && r.length >= 6 && Number.isFinite(r[0]) && typeof r[1] === 'string'
-  && Number.isFinite(r[2]) && Number.isFinite(r[3]) && Number.isFinite(r[4]) && Number.isFinite(r[5]);
+export const isCallRow = (r) => Array.isArray(r) && r.length >= 6 && Number.isFinite(r[0]) && typeof r[1] === 'string'
+  && Number.isFinite(r[2]) && Number.isFinite(r[3]) && Number.isFinite(r[4]) && Number.isFinite(r[5])
+  && (r.length < 8 || (Number.isSafeInteger(r[6]) && r[6] >= 0));
 
 const rowCalls = (entry) => {
   let n = 0;
-  for (const r of entry.calls) n += Array.isArray(r) && r.length >= 8 ? r[6] : 1;
+  for (const r of entry.calls) {
+    if (isCallRow(r)) n += r.length >= 8 ? r[6] : 1;
+  }
   return n;
 };
 
-const rowTokens = (entry) => entry.calls.reduce((sum, r) => sum + r[2] + r[3] + r[4] + r[5], 0);
+const rowTokens = (entry) => entry.calls.reduce((sum, r) => isCallRow(r) ? sum + r[2] + r[3] + r[4] + r[5] : sum, 0);
 const archiveMetadata = ['parent', 'agent', 'project_id', 'project_name', 'first_input', 'title', 'label'];
 
 // Keep the most complete usage and fill missing metadata even from a smaller scan.
@@ -1590,7 +1597,7 @@ export function archiveEntry(entry) {
   if (entry.archived) return entry;
   const buckets = new Map();
   for (const row of entry.calls) {
-    if (!Array.isArray(row) || row.length < 6) continue;
+    if (!isCallRow(row)) continue;
     const [ts, model, inp, out, cache, think] = row;
     const n = row.length >= 8 ? row[6] : 1;
     const long = row.length >= 8 ? (row[7] ? 1 : 0) : (inp + cache > ARCHIVE_LONG_THRESHOLD ? 1 : 0);
@@ -1605,7 +1612,7 @@ export function archiveEntry(entry) {
     }
   }
   const out = { ...entry, calls: Array.from(buckets.values()), archived: true };
-  if (!entry.calls.some((row) => row?.length >= 8)) out.bucket_sec = ARCHIVE_BUCKET_SEC;
+  if (!entry.calls.some((row) => isCallRow(row) && row.length >= 8)) out.bucket_sec = ARCHIVE_BUCKET_SEC;
   delete out.fp;
   delete out.stale;
   return out;
@@ -2079,7 +2086,7 @@ export async function scan(roots, {
 
   const convs = [];
   for (const [key, entry, label, stem] of perDb) {
-    if (!entry.calls || !entry.calls.length) continue;
+    if (!Array.isArray(entry.calls) || !entry.calls.some(isCallRow)) continue;
     const conv = {
       id: stem,
       source: label,
@@ -2115,6 +2122,7 @@ export async function scan(roots, {
     const convKey = (rootId !== stem || parentIds.has(stem)) ? rootId : key;
 
     for (const row of entry.calls) {
+      if (!isCallRow(row)) continue;
       const [ts, rawModel, inp, out, cache, think] = row;
       // Archived rows are pre-aggregated: [.., calls, long_context].
       const n = row.length >= 8 ? row[6] : 1;

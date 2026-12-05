@@ -3,7 +3,7 @@
 //
 //   node scripts/share-art/build.mjs             check art-src/ against art-src/roster.json (default)
 //   node scripts/share-art/build.mjs --shade     shade flat generator output in art-raw/inbox/ into art-out/
-//   node scripts/share-art/build.mjs --shade --check   same, but do not write the web module
+//   node scripts/share-art/build.mjs --shade --module-out <file>   also write a JS module (--check skips it)
 //
 // Layout:
 //   art-src/roster.json                       characters, stages, idle names, arenas, grid constants
@@ -17,6 +17,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 
 import { decodePng, encodePng } from './png.mjs';
 import { PALETTE, shadeBackground, shadeLayer, shadeSprite, sliceGrid, spriteFitScale } from './shade.mjs';
@@ -197,7 +198,7 @@ img.dark{background:#1d2340}.hide{display:none}
 </style></head><body><h1>Share art preview</h1><p>Master palette (${PALETTE.length} colours, one ramp per row):</p><div class="pal">${swatches}</div>${compositeHtml(rows)}${items}</body></html>`;
 }
 
-export function run({ srcDir = join(ROOT, 'art-raw', 'inbox'), outDir = join(ROOT, 'art-out'), moduleOut = join(ROOT, 'sidecars', 'agy-lens', 'web', 'views', 'share-assets.js'), writeModule = true, log = console.log } = {}) {
+export function run({ srcDir = join(ROOT, 'art-raw', 'inbox'), outDir = join(ROOT, 'art-out'), moduleOut, writeModule = true, log = console.log } = {}) {
   if (!existsSync(srcDir)) {
     log(`No ${relative(ROOT, srcDir) || srcDir}/ folder. Put flat generator PNGs there (see docs/share-art.md).`);
     return [];
@@ -252,7 +253,7 @@ export function run({ srcDir = join(ROOT, 'art-raw', 'inbox'), outDir = join(ROO
   }
   writeFileSync(join(outDir, 'preview.html'), previewHtml(rows, srcDir, outDir));
   log(`preview: ${relative(ROOT, join(outDir, 'preview.html'))}`);
-  if (writeModule && rows.length) {
+  if (moduleOut && writeModule && rows.length) {
     writeFileSync(moduleOut, renderAssetModule(rows));
     const total = rows.reduce((a, r) => a + r.bytes, 0);
     log(`module:  ${relative(ROOT, moduleOut)}  (${rows.length} assets, ${(total / 1024).toFixed(1)} KB of PNG)`);
@@ -335,6 +336,13 @@ export function catalog({ srcDir = join(ROOT, 'art-src'), log = console.log } = 
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  if (process.argv.includes('--shade')) run({ writeModule: !process.argv.includes('--check') });
+  const { values } = parseArgs({
+    options: {
+      shade: { type: 'boolean' },
+      check: { type: 'boolean' },
+      'module-out': { type: 'string' },
+    },
+  });
+  if (values.shade) run({ moduleOut: values['module-out'], writeModule: !values.check });
   else process.exitCode = catalog().problems.length ? 1 : 0;
 }

@@ -37,7 +37,7 @@ Never get blindsided by a 5-hour wall, silent context trimming, quiet weekly quo
 
 ## Install (30 seconds)
 
-You only need the **Antigravity 2.0 desktop app**. It ships Node.js 24 with built-in `node:sqlite`, so there is nothing else to install.
+The **Antigravity 2.0 desktop app** includes the Node.js 24 runtime and built-in `node:sqlite` that Agy Lens uses. On macOS and Linux, `install.sh` uses `curl`, `unzip`, and either `sha256sum` or `shasum`.
 
 **Windows (PowerShell)**
 
@@ -50,6 +50,8 @@ irm https://raw.githubusercontent.com/Aoike123/agy-lens/main/scripts/install.ps1
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-lens/main/scripts/install.sh | bash
 ```
+
+Both installers verify the ZIP against the release’s `SHA256SUMS.txt` and preserve `sidecars/agy-lens/.data` on reinstall. They automatically remove the legacy `antigravity-pulse` folder. If they find `desktop-context`, they warn you so you can disable or remove it to avoid duplicate panels.
 
 Then restart Antigravity, turn on **Agy Lens** under **Customizations → Installed**, and open it from the right-side pane of any conversation. Future releases show an in-panel **Update now** banner with automatic SHA-256 verification and atomic rollback.
 
@@ -72,8 +74,6 @@ agy plugin install https://github.com/Aoike123/agy-lens
 ```bash
 git clone https://github.com/Aoike123/agy-lens.git ~/.gemini/config/plugins/agy-lens
 ```
-
-The installers replace the files atomically and clean up folders left by older versions, so you don't get duplicate panels.
 
 </details>
 

@@ -64,14 +64,17 @@ export function dedupeModels(list) {
 }
 
 export function poolLimits(p, lang = 'en') {
+  if (!p || typeof p !== 'object') return [];
   const raw = Array.isArray(p.limits) && p.limits.length ? p.limits : [{ remaining_fraction: p.remaining_fraction, reset_time: p.reset_time }];
-  return raw.map((l) => ({
-    kind: l.kind || '',
-    inferred: !!l.inferred,
-    f: fraction(l.remaining_fraction),
-    reset_time: l.reset_time || null,
-    label: (lang === 'zh' ? l.label_zh : l.label) || l.label || '',
-  }));
+  return raw
+    .filter((l) => l && typeof l === 'object')
+    .map((l) => ({
+      kind: l.kind || '',
+      inferred: !!l.inferred,
+      f: fraction(l.remaining_fraction),
+      reset_time: l.reset_time || null,
+      label: (lang === 'zh' ? l.label_zh : l.label) || l.label || '',
+    }));
 }
 
 export function limitLabel(l, single, t) {
@@ -850,7 +853,8 @@ function calendarChart(scales, scale, endDay, period, t, lang, pk, state) {
     : new Date(endDay.getFullYear(), endDay.getMonth() - 3, endDay.getDate() + 1);
   const upper = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() + 1);
   const shown = period === 'all' ? all : all.filter((s) => tsOf(s.start_at) < +upper && (tsOf(s.end_at) > +lower || tsOf(s.start_at) === +lower));
-  const refVal = scales?.baseline_usd || 0;
+  const rawRef = Number(scales?.baseline_usd);
+  const refVal = Number.isFinite(rawRef) ? rawRef : 0;
   const drilledCy = state && (shown.find((s) => cycleKeyOf(s) === state.cycleKey) || all.find((s) => cycleKeyOf(s) === state.cycleKey) || null);
   const isDrilled = Boolean(drilledCy);
   const overview = renderBars(shown, refVal, -1, t, lang, {
@@ -861,7 +865,7 @@ function calendarChart(scales, scale, endDay, period, t, lang, pk, state) {
   const detail = isDrilled ? renderCycleDrillHtml(drilledCy, refVal, state.activeIdx, t, lang) : '';
   const summary = t(scale === 'day' ? 'dailySummary' : 'weeklySummary', fmtInt(shown.length, lang));
   const oxStyle = state && state.ox ? ` style="--ox:${esc(state.ox)}"` : '';
-  const html = `<div class="cy-stage" data-ref-val="${refVal}"${oxStyle}><div class="cy-overview" aria-hidden="${isDrilled}"${isDrilled ? ' inert' : ''}>${overview}</div><div class="cy-drill" aria-hidden="${!isDrilled}"${isDrilled ? '' : ' inert'}>${detail}</div></div>`;
+  const html = `<div class="cy-stage" data-ref-val="${esc(String(refVal))}"${oxStyle}><div class="cy-overview" aria-hidden="${isDrilled}"${isDrilled ? ' inert' : ''}>${overview}</div><div class="cy-drill" aria-hidden="${!isDrilled}"${isDrilled ? '' : ' inert'}>${detail}</div></div>`;
   return { html, drilledCy, refVal, summary };
 }
 
@@ -1078,7 +1082,7 @@ export function renderQuotaHtml({
   if (data && !data.error) {
     meta = quotaMetaHtml(data, { t, lang });
     tip = data.fetched_at ? t('fetchedAt', fmtTime(data.fetched_at, true, lang)) : '';
-    const pools = Array.isArray(data.pools) ? data.pools : [];
+    const pools = Array.isArray(data.pools) ? data.pools.filter((p) => p && typeof p === 'object') : [];
     const limitedPools = pools.filter((p) => !isUnlimitedPool(p, lang));
     const unlimitedPools = pools.filter((p) => isUnlimitedPool(p, lang));
     const poolOrder = limitedPools.map((p) => p && p.category).filter(Boolean);
@@ -1129,6 +1133,8 @@ export function createQuotaController({
   let wakeState = null;
   let wakeLoading = false;
   let wakePollTimer = null;
+  let wakeRev = 0;
+  let wakeResyncNeeded = false;
   const wakeToggleBusy = new Set();
   const wakeNotices = new Map(); // pk -> { ok, text }
   const drillState = new Map(); // pk -> { cycleKey, ox, activeIdx }
@@ -1163,9 +1169,15 @@ export function createQuotaController({
   async function loadWakeState() {
     if (!getJson || wakeLoading || !loader.data || loader.data.error) return;
     wakeLoading = true;
+    wakeResyncNeeded = false;
+    const myRev = wakeRev;
     const prevInFlight = hasAnyWakeInFlight(wakeState);
     try {
       const res = await getJson('/api/quota/wake');
+      if (myRev !== wakeRev || wakeToggleBusy.size > 0) {
+        wakeResyncNeeded = true;
+        return;
+      }
       if (!res || typeof res !== 'object' || res.error || !res.pools) return;
       const changed = JSON.stringify(res) !== JSON.stringify(wakeState);
       wakeState = res;
@@ -1180,6 +1192,10 @@ export function createQuotaController({
     } catch { /* wake endpoint optional in mock/static environments */ }
     finally {
       wakeLoading = false;
+      if (wakeResyncNeeded && wakeToggleBusy.size === 0) {
+        wakeResyncNeeded = false;
+        loadWakeState();
+      }
     }
   }
 
@@ -1187,22 +1203,34 @@ export function createQuotaController({
     if (!pk || !postJson || wakeToggleBusy.has(pk)) return;
     const curAuto = Boolean(wakeState && wakeState.pools && wakeState.pools[pk] && wakeState.pools[pk].auto);
     wakeToggleBusy.add(pk);
+    wakeRev += 1;
     setWakeNotice(pk, true, '');
     paint();
     try {
       const res = await postJson('/api/quota/wake/config', { pool: pk, auto: !curAuto });
+      wakeRev += 1;
       if (res && res.wake && res.wake.pools) {
-        wakeState = res.wake;
+        const prevPools = wakeState && wakeState.pools ? wakeState.pools : {};
+        const nextPools = { ...prevPools };
+        if (Object.hasOwn(res.wake.pools, pk)) {
+          nextPools[pk] = res.wake.pools[pk];
+        }
+        wakeState = { ...(wakeState || {}), ...res.wake, pools: nextPools };
         if (hasAnyWakeInFlight(wakeState)) scheduleWakePoll();
       }
       if (res && res.ok === false) {
         setWakeNotice(pk, false, getT()('wakeFail', res.message || ''));
       }
     } catch (err) {
+      wakeRev += 1;
       setWakeNotice(pk, false, getT()('wakeFail', (err && err.message) || ''));
     } finally {
       wakeToggleBusy.delete(pk);
       paint();
+      if (wakeToggleBusy.size === 0) {
+        if (wakeLoading) wakeResyncNeeded = true;
+        else loadWakeState();
+      }
     }
   }
 

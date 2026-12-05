@@ -4,11 +4,10 @@
 // Pure ESM, zero external dependencies.
 
 import { existsSync, readFileSync } from 'node:fs';
-import http from 'node:http';
-import https from 'node:https';
 import { isValidPoolSlug } from './catalog.mjs';
 import { writeJsonAtomic } from './pb.mjs';
 import { priceInfo } from './pricing.mjs';
+import { requestLsRpc } from './quota.mjs';
 
 export const WAKE_STATE_VERSION = 1;
 export const AUTO_WAKE_COOLDOWN_MS = 12 * 60 * 60 * 1000;
@@ -159,7 +158,7 @@ function normalizeIsoOrNull(v) {
 }
 
 export function normalizeWakeState(raw) {
-  const out = { version: WAKE_STATE_VERSION, pools: {} };
+  const out = { version: WAKE_STATE_VERSION, pools: Object.create(null) };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   const src = raw.pools && typeof raw.pools === 'object' && !Array.isArray(raw.pools) ? raw.pools : {};
   for (const [pk, entry] of Object.entries(src)) {
@@ -238,12 +237,16 @@ export function setPoolAutoWake(filePath, poolCategory, auto, { memoryGuard = de
   }
   const st = loadWakeState(filePath);
   const cur = st.pools[poolCategory] || emptyPoolEntry();
+  const hadErr = Boolean(cur.last_error);
   cur.auto = Boolean(auto);
   if (!cur.auto) {
-    const hadErr = Boolean(cur.last_error);
     cur.pending_latched = false;
     if (hadErr) cur.last_attempt_at = null;
     cur.last_error = null;
+  }
+  st.pools[poolCategory] = cur;
+  const saved = writeWakeStateStrict(filePath, st);
+  if (!cur.auto) {
     const gk = guardKey(filePath, poolCategory);
     const mem = memoryGuard && memoryGuard.get(gk);
     if (mem) {
@@ -253,66 +256,25 @@ export function setPoolAutoWake(filePath, poolCategory, auto, { memoryGuard = de
       });
     }
   }
-  st.pools[poolCategory] = cur;
-  return saveWakeState(filePath, st);
+  return saved;
 }
 
 /**
  * Calls Antigravity's documented local Connect HTTP+JSON ConversationService.
  */
-export function conversationRequest(method, body, { timeoutMs = 15000 } = {}) {
-  const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
-  const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-  if (!addr || !csrf) {
-    const err = new Error('Language server unavailable');
-    err.code = 'NO_LS';
-    return Promise.reject(err);
-  }
-  return new Promise((resolve, reject) => {
-    const base = new URL(addr.startsWith('http') ? addr : `http://${addr}`);
-    const data = JSON.stringify(body || {});
-    const transport = base.protocol === 'https:' ? https : http;
-    const req = transport.request({
-      hostname: base.hostname,
-      port: base.port,
-      path: `/product.v1.ConversationService/${method}`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrf,
-        'Content-Length': Buffer.byteLength(data),
-      },
-      timeout: timeoutMs,
-      rejectUnauthorized: false,
-    }, (res) => {
-      let text = '';
-      res.on('data', (chunk) => { text += chunk; });
-      res.on('end', () => {
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          let detail = '';
-          try {
-            const parsed = JSON.parse(text);
-            detail = parsed?.message || parsed?.error || '';
-          } catch { /* ignore */ }
-          reject(new Error(`${method}: HTTP ${res.statusCode}${detail ? ` (${detail})` : ''}`));
-          return;
-        }
-        if (!text.trim()) {
-          resolve({});
-          return;
-        }
-        try {
-          resolve(JSON.parse(text));
-        } catch (e) {
-          reject(e);
-        }
-      });
-    });
-    req.on('timeout', () => req.destroy(new Error(`${method}: timeout`)));
-    req.on('error', reject);
-    req.end(data);
+export async function conversationRequest(method, body, { timeoutMs = 15000 } = {}) {
+  const { statusCode, text } = await requestLsRpc('product.v1.ConversationService', method, body || {}, {
+    csrfHeader: 'x-antigravity-csrf-token', timeoutMs, unavailableMessage: 'Language server unavailable',
   });
+  if (statusCode < 200 || statusCode >= 300) {
+    let detail = '';
+    try {
+      const parsed = JSON.parse(text);
+      detail = parsed?.message || parsed?.error || '';
+    } catch { /* ignore */ }
+    throw new Error(`${method}: HTTP ${statusCode}${detail ? ` (${detail})` : ''}`);
+  }
+  return text.trim() ? JSON.parse(text) : {};
 }
 
 export function buildWakePayload(wakeState, quotaResult = null, { inFlightPools = defaultInFlight, customPrices = {} } = {}) {
@@ -356,8 +318,20 @@ function readRunState(resp) {
 }
 
 function readConversationId(resp) {
-  const raw = resp?.conversation?.id || resp?.id || '';
-  return typeof raw === 'string' ? raw.trim() : '';
+  for (const id of [resp?.conversation?.id, resp?.id]) {
+    if (typeof id === 'string' && id.trim()) return id.trim();
+  }
+  return '';
+}
+
+function wakeSkipReason(entry, memory, attemptMs, autoCooldownMs) {
+  if (!entry.auto) return 'disabled';
+  if (entry.pending_latched || memory?.latched) return 'latched';
+  const latestAttemptMs = Math.max(
+    entry.last_attempt_at ? Date.parse(entry.last_attempt_at) : -Infinity,
+    Number.isFinite(memory?.lastAttemptMs) ? memory.lastAttemptMs : -Infinity,
+  );
+  return attemptMs - latestAttemptMs < autoCooldownMs ? 'cooldown' : null;
 }
 
 /**
@@ -391,23 +365,8 @@ export async function wakePoolCycle({
   const st0 = loadWakeState(wakeStatePath);
   const entry0 = st0.pools[poolCategory] || emptyPoolEntry();
   const gk = guardKey(wakeStatePath, poolCategory);
-  const mem0 = memoryGuard && memoryGuard.get(gk);
-  const nowMs = nowFn();
-  const diskAttemptMs = entry0.last_attempt_at ? Date.parse(entry0.last_attempt_at) : NaN;
-  const memAttemptMs = mem0 && Number.isFinite(mem0.lastAttemptMs) ? mem0.lastAttemptMs : NaN;
-  const lastAttemptMs = Number.isFinite(diskAttemptMs) && Number.isFinite(memAttemptMs)
-    ? Math.max(diskAttemptMs, memAttemptMs)
-    : (Number.isFinite(diskAttemptMs) ? diskAttemptMs : memAttemptMs);
-
-  if (!entry0.auto) {
-    return { ok: true, skipped: 'disabled', pool: poolCategory };
-  }
-  if (entry0.pending_latched || (mem0 && mem0.latched)) {
-    return { ok: true, skipped: 'latched', pool: poolCategory };
-  }
-  if (Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < autoCooldownMs) {
-    return { ok: true, skipped: 'cooldown', pool: poolCategory };
-  }
+  const skipped = wakeSkipReason(entry0, memoryGuard && memoryGuard.get(gk), nowFn(), autoCooldownMs);
+  if (skipped) return { ok: true, skipped, pool: poolCategory };
 
   inFlightPools.add(poolCategory);
   try {
@@ -433,10 +392,11 @@ export async function wakePoolCycle({
     // Persist latch + attempt timestamp BEFORE any billable RPC call.
     // If state cannot be persisted to disk, abort with 0 model calls.
     const attemptMs = nowFn();
-    const attemptIso = new Date(attemptMs).toISOString();
     const st1 = loadWakeState(wakeStatePath);
     const cur1 = st1.pools[poolCategory] || emptyPoolEntry();
-    cur1.last_attempt_at = attemptIso;
+    const latestSkip = wakeSkipReason(cur1, memoryGuard && memoryGuard.get(gk), attemptMs, autoCooldownMs);
+    if (latestSkip) return { ok: true, skipped: latestSkip, pool: poolCategory };
+    cur1.last_attempt_at = new Date(attemptMs).toISOString();
     cur1.pending_latched = true;
     cur1.last_error = null;
     st1.pools[poolCategory] = cur1;
@@ -474,64 +434,51 @@ export async function wakePoolCycle({
       }
     }
 
-    if (!chosen) {
-      const msg = (lastCreateErr && lastCreateErr.message) || 'Failed to create wake conversation';
+    if (!chosen || !convId) {
+      const msg = chosen ? 'CreateConversation: missing conversation ID'
+        : (lastCreateErr && lastCreateErr.message) || 'Failed to create wake conversation';
       const stErr = loadWakeState(wakeStatePath);
       const curErr = stErr.pools[poolCategory] || emptyPoolEntry();
       curErr.pending_latched = true;
       curErr.last_error = msg.slice(0, 200);
       stErr.pools[poolCategory] = curErr;
       saveWakeState(wakeStatePath, stErr);
-      return { ok: false, error: 'create_failed', message: msg };
+      return chosen ? { ok: false, error: 'missing_conversation_id' }
+        : { ok: false, error: 'create_failed', message: msg };
     }
 
     let idle = false;
-    if (convId) {
-      const deadline = nowFn() + Math.max(0, pollTimeoutMs);
-      while (nowFn() <= deadline) {
-        try {
-          const info = await requestFn('GetConversation', { conversationId: convId }, { timeoutMs: 8000 });
-          const rs = readRunState(info);
-          if (rs === 'RUN_STATE_IDLE' || rs === 'RUN_STATE_CANCELLING') {
-            idle = true;
-            break;
-          }
-        } catch {
+    const deadline = nowFn() + Math.max(0, pollTimeoutMs);
+    while (nowFn() <= deadline) {
+      try {
+        const info = await requestFn('GetConversation', { conversationId: convId }, { timeoutMs: 8000 });
+        const rs = readRunState(info);
+        if (rs === 'RUN_STATE_IDLE' || rs === 'RUN_STATE_CANCELLING') {
+          idle = true;
           break;
         }
-        if (nowFn() + pollIntervalMs > deadline) break;
-        await sleepFn(pollIntervalMs);
+      } catch {
+        break;
       }
+      if (nowFn() + pollIntervalMs > deadline) break;
+      await sleepFn(pollIntervalMs);
     }
 
-    let cleanup = null;
-    if (convId) {
-      if (idle) {
-        try {
-          await requestFn('DeleteConversation', { conversationId: convId }, { timeoutMs: 8000 });
-          cleanup = 'deleted';
-        } catch {
-          try {
-            await requestFn('UpdateConversation', {
-              conversationId: convId,
-              annotations: { archived: true },
-            }, { timeoutMs: 8000 });
-            cleanup = 'archived';
-          } catch {
-            cleanup = 'kept';
-          }
-        }
-      } else {
-        try {
-          await requestFn('UpdateConversation', {
-            conversationId: convId,
-            annotations: { archived: true },
-          }, { timeoutMs: 8000 });
-          cleanup = 'archived';
-        } catch {
-          cleanup = 'kept';
-        }
-      }
+    let cleanup = 'kept';
+    if (idle) {
+      try {
+        await requestFn('DeleteConversation', { conversationId: convId }, { timeoutMs: 8000 });
+        cleanup = 'deleted';
+      } catch { /* try archiving below */ }
+    }
+    if (cleanup !== 'deleted') {
+      try {
+        await requestFn('UpdateConversation', {
+          conversationId: convId,
+          annotations: { archived: true },
+        }, { timeoutMs: 8000 });
+        cleanup = 'archived';
+      } catch { /* kept */ }
     }
 
     let postQuota = freshQuota;

@@ -2,9 +2,10 @@
 // date/number/filesystem helpers shared across Agy Lens backend modules.
 // Pure ESM, zero external dependencies.
 
-import { mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const EMPTY_BYTES = new Uint8Array(0);
@@ -188,17 +189,40 @@ export function defaultDataDir() {
   return raw ? resolve(expandHome(raw)) : join(HERE, '..', '.data');
 }
 
+export function containedRealPath(root, target, { directory = false } = {}) {
+  const realRoot = realpathSync(root);
+  const realTarget = realpathSync(target);
+  const rel = relative(realRoot, realTarget);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Path outside root');
+  const st = statSync(realTarget);
+  if (!(directory ? st.isDirectory() : st.isFile())) throw new Error('Unexpected file type');
+  return realTarget;
+}
+
+const transientRenameErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
+export function replaceFile(from, to) {
+  for (let retries = 0; ; retries += 1) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (err) {
+      if (process.platform !== 'win32' || retries >= 3 || !transientRenameErrors.has(err.code)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+}
+
 export function writeJsonAtomic(filePath, data) {
   const target = expandHome(filePath);
   mkdirSync(dirname(target), { recursive: true });
   const text = JSON.stringify(data);
-  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${target}.${randomUUID()}.tmp`;
   try {
     writeFileSync(tmp, text, 'utf8');
-    renameSync(tmp, target);
-  } catch {
+    replaceFile(tmp, target);
+  } catch (err) {
     try { unlinkSync(tmp); } catch { /* ignore */ }
-    writeFileSync(target, text, 'utf8');
+    throw err;
   }
 }
 

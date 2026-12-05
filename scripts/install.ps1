@@ -47,62 +47,105 @@ if ($Help) {
 
 if ($Version) {
   $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
-  $Url = "https://github.com/$Repo/releases/download/$Tag/$PluginName-$Tag.zip"
+  $ReleaseUrl = "https://github.com/$Repo/releases/download/$Tag"
+  $ZipName = "$PluginName-$Tag.zip"
 } else {
-  $Url = "https://github.com/$Repo/releases/latest/download/$PluginName.zip"
+  $ReleaseUrl = "https://github.com/$Repo/releases/latest/download"
+  $ZipName = "$PluginName.zip"
 }
+$Url = "$ReleaseUrl/$ZipName"
 
 if ($DryRun) {
   Write-Host "[dry-run] Agy Lens installer"
   Write-Host "[dry-run] Repository:   $Repo"
   Write-Host "[dry-run] Download URL: $Url"
   Write-Host "[dry-run] Target dir:   $TargetDir"
-  if ((Test-Path $LegacyPulseDir) -and ($LegacyPulseDir -ne $TargetDir)) {
+  if ((Test-Path -LiteralPath $LegacyPulseDir) -and ($LegacyPulseDir -ne $TargetDir)) {
     Write-Host "[dry-run] Would remove legacy install: $LegacyPulseDir"
   }
-  if (Test-Path $LegacyDesktopDir) {
+  if (Test-Path -LiteralPath $LegacyDesktopDir) {
     Write-Host "[dry-run] Note: Legacy folder exists at $LegacyDesktopDir"
   }
   return
 }
 
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-lens-install-" + [Guid]::NewGuid().ToString("N"))
-$ZipPath = Join-Path $TempDir "$PluginName.zip"
-$ExtractDir = Join-Path $TempDir "extract"
-$BackupDir = "$TargetDir.bak-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+$InstallId = [Guid]::NewGuid().ToString("N")
+$LockDir = Join-Path $PluginsRoot ".agy-lens-install.lock"
+$LockCandidate = Join-Path $PluginsRoot ".agy-lens-install-$InstallId"
+$BackupDir = "$TargetDir.bak-" + $InstallId.Substring(0, 8)
+$ZipPath = Join-Path $LockDir "$PluginName.zip"
+$SumsPath = Join-Path $LockDir "SHA256SUMS.txt"
+$ExtractDir = Join-Path $LockDir "extract"
+
+# Renaming a unique directory acquires the lock atomically, even on simultaneous starts.
+[System.IO.Directory]::CreateDirectory($LockCandidate) | Out-Null
+try {
+  [System.IO.Directory]::Move($LockCandidate, $LockDir)
+} catch {
+  [System.IO.Directory]::Delete($LockCandidate)
+  throw "Could not acquire install lock at ${LockDir}: $_"
+}
 
 try {
-  New-Item -ItemType Directory -Force -Path $TempDir, $ExtractDir, $PluginsRoot | Out-Null
   Write-Host "Downloading Agy Lens ($Url)..." -ForegroundColor Cyan
-  Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+  Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing -TimeoutSec 180
+  Invoke-WebRequest -Uri "$ReleaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing -TimeoutSec 180
+
+  $EntryPattern = '^(\S+)\s+\*?' + [regex]::Escape($ZipName) + '\s*$'
+  $ExpectedHashes = @(foreach ($Line in (Get-Content -LiteralPath $SumsPath)) {
+    if ($Line -cmatch $EntryPattern) { $Matches[1] }
+  })
+  if ($ExpectedHashes.Count -ne 1 -or $ExpectedHashes[0] -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "Expected one SHA-256 entry for $ZipName in SHA256SUMS.txt"
+  }
+  if ((Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash -ne $ExpectedHashes[0]) {
+    throw "SHA-256 mismatch for $ZipName"
+  }
 
   Write-Host "Extracting package..." -ForegroundColor Cyan
-  Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
+  Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
 
   $SourceDir = Join-Path $ExtractDir $PluginName
-  if (-not (Test-Path (Join-Path $SourceDir "plugin.json"))) {
-    throw "Invalid package: missing $PluginName/plugin.json"
+  foreach ($File in @("plugin.json", "sidecars/agy-lens/main.mjs", "sidecars/agy-lens/sidecar.json", "sidecars/agy-lens/web/index.html")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $SourceDir $File) -PathType Leaf)) {
+      throw "Invalid package: missing $PluginName/$File"
+    }
   }
 
-  $MovedBackup = $false
-  if (Test-Path $TargetDir) {
-    Move-Item -Path $TargetDir -Destination $BackupDir -Force
-    $MovedBackup = $true
-  }
+  $RestoreBackup = $false
   try {
-    Move-Item -Path $SourceDir -Destination $TargetDir -Force
-    if ($MovedBackup -and (Test-Path $BackupDir)) {
-      Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $TargetDir) {
+      if (Test-Path -LiteralPath $BackupDir) {
+        throw "Backup path already exists: $BackupDir"
+      }
+      $RestoreBackup = $true
+      Move-Item -LiteralPath $TargetDir -Destination $BackupDir
     }
-  } catch {
-    if ($MovedBackup -and -not (Test-Path $TargetDir) -and (Test-Path $BackupDir)) {
-      Move-Item -Path $BackupDir -Destination $TargetDir -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $SourceDir -Destination $TargetDir
+    if ($RestoreBackup) {
+      $BackupData = Join-Path $BackupDir "sidecars/agy-lens/.data"
+      $TargetData = Join-Path $TargetDir "sidecars/agy-lens/.data"
+      if (Test-Path -LiteralPath $BackupData) {
+        if (Test-Path -LiteralPath $TargetData) {
+          Remove-Item -LiteralPath $TargetData -Recurse -Force
+        }
+        Copy-Item -LiteralPath $BackupData -Destination $TargetData -Recurse -Force
+      }
+      $RestoreBackup = $false
+      Remove-Item -LiteralPath $BackupDir -Recurse -Force
     }
-    throw
+  } finally {
+    if ($RestoreBackup -and (Test-Path -LiteralPath $BackupDir)) {
+      if (Test-Path -LiteralPath $TargetDir) {
+        Move-Item -LiteralPath $TargetDir -Destination (Join-Path $LockDir "failed-install")
+      }
+      Move-Item -LiteralPath $BackupDir -Destination $TargetDir
+      Write-Host "Restored previous install: $TargetDir" -ForegroundColor Yellow
+    }
   }
 
-  if ((Test-Path $LegacyPulseDir) -and ($LegacyPulseDir -ne $TargetDir)) {
-    Remove-Item -Path $LegacyPulseDir -Recurse -Force -ErrorAction SilentlyContinue
+  if ((Test-Path -LiteralPath $LegacyPulseDir) -and ($LegacyPulseDir -ne $TargetDir)) {
+    Remove-Item -LiteralPath $LegacyPulseDir -Recurse -Force
     Write-Host "Removed legacy plugin folder: $LegacyPulseDir" -ForegroundColor Yellow
   }
 
@@ -114,12 +157,10 @@ try {
   Write-Host "  2. Open Customizations -> Installed, and enable 'Agy Lens' / 在设置 Customizations -> Installed 中启用 Agy Lens"
   Write-Host "  3. Open any conversation and open 'Agy Lens' in the right-side pane / 打开任意对话，在右侧边栏打开 Agy Lens"
 
-  if (Test-Path $LegacyDesktopDir) {
+  if (Test-Path -LiteralPath $LegacyDesktopDir) {
     Write-Host ""
     Write-Host "Note: Legacy folder found at $LegacyDesktopDir. Remove or disable it to avoid duplicate panels." -ForegroundColor Yellow
   }
 } finally {
-  if (Test-Path $TempDir) {
-    Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
-  }
+  Remove-Item -LiteralPath $LockDir -Recurse -Force
 }

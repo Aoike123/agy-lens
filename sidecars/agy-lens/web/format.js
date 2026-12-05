@@ -724,34 +724,73 @@ export function mergeModels(list, { period = null, quotaCalibration = null } = {
   return [...map.values()].sort((a, b) => allTok(b) - allTok(a) || newTok(b) - newTok(a));
 }
 
-export async function getJson(path, query, fetchFn) {
-  if (typeof fetchFn !== 'function') throw new Error('fetch function required');
-  const qs = new URLSearchParams(query || {}).toString();
-  const res = await fetchFn(qs ? `${path}?${qs}` : path);
-  return res.json();
+async function fetchJsonWithTimeout(url, init, fetchFn, { timeoutMs = 15000, signal: extSignal = null } = {}) {
+  const ms = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  let onExtAbort = null;
+  if (ac && extSignal) {
+    if (extSignal.aborted) ac.abort(extSignal.reason);
+    else {
+      onExtAbort = () => ac.abort(extSignal.reason);
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+  }
+  const reqInit = ac ? { ...(init || {}), signal: ac.signal } : init;
+  const fetchPromise = reqInit ? fetchFn(url, reqInit) : fetchFn(url);
+  try {
+    const res = ms > 0
+      ? await Promise.race([
+        fetchPromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            if (ac) try { ac.abort(); } catch { /* ignore */ }
+            reject(new Error('Request timeout'));
+          }, ms);
+        }),
+      ])
+      : await fetchPromise;
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      throw new Error('Invalid JSON response');
+    }
+    if (!res.ok) {
+      throw new Error((payload && (payload.message || payload.error)) || `HTTP ${res.status}`);
+    }
+    return payload;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
+  }
 }
 
-export async function postJson(path, body, fetchFn) {
+export async function getJson(path, query, fetchFn, opts = {}) {
   if (typeof fetchFn !== 'function') throw new Error('fetch function required');
-  const res = await fetchFn(path, {
+  const qs = new URLSearchParams(query || {}).toString();
+  const url = qs ? `${path}?${qs}` : path;
+  return fetchJsonWithTimeout(url, null, fetchFn, { timeoutMs: 15000, ...opts });
+}
+
+export async function postJson(path, body, fetchFn, opts = {}) {
+  if (typeof fetchFn !== 'function') throw new Error('fetch function required');
+  return fetchJsonWithTimeout(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body || {}),
-  });
-  let payload = null;
-  try {
-    payload = await res.json();
-  } catch {
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    throw new Error('Invalid JSON response');
-  }
-  if (!res.ok) {
-    throw new Error((payload && (payload.message || payload.error)) || `HTTP ${res.status}`);
-  }
-  return payload;
+  }, fetchFn, { timeoutMs: 30000, ...opts });
 }
 
 export function makeLoader(path, staleMs, { getJson: getJsonFn, paint, keyOf, onMeta, onSilent, onBusyChange }) {
+  const safePaint = () => {
+    try {
+      paint();
+    } catch (err) {
+      console.error('[agy-lens] render error:', err);
+    }
+  };
   const st = { data: null, lastKey: '', loading: false, manual: false, error: null, loadedAt: 0 };
   st.load = async ({ refresh = false, silent = false } = {}) => {
     if (st.loading) return;
@@ -760,7 +799,7 @@ export function makeLoader(path, staleMs, { getJson: getJsonFn, paint, keyOf, on
     st.manual = !bg;
     if (!bg) st.error = null;
     if (onBusyChange) onBusyChange();
-    if (!bg) paint();
+    if (!bg) safePaint();
     try {
       const data = await getJsonFn(path, refresh ? { refresh: 'true' } : null);
       if (!data || typeof data !== 'object') throw new Error('invalid response');
@@ -781,15 +820,15 @@ export function makeLoader(path, staleMs, { getJson: getJsonFn, paint, keyOf, on
       st.loading = false;
       st.manual = false;
       if (onBusyChange) onBusyChange();
-      if (!bg) paint();
+      if (!bg) safePaint();
     }
   };
   st.open = () => {
     if (!st.data) {
       if (!st.loading) st.load({ refresh: false, silent: false });
-      else paint();
+      else safePaint();
     } else {
-      paint();
+      safePaint();
       if (!st.loading && Date.now() - st.loadedAt > staleMs) st.load({ refresh: false, silent: true });
     }
   };

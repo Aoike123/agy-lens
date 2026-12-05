@@ -5,28 +5,16 @@
  */
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
-  catalogEntry,
-  contextLimit,
-  loadModelCatalog,
-  modelId,
-  modelLabel,
-  modelName,
-} from '../sidecars/agy-lens/lib/catalog.mjs';
+import { modelLabel } from '../sidecars/agy-lens/lib/catalog.mjs';
 import {
   buildReport,
-  collectStats,
   defaultConversationsDir,
-  detectSystemFiles,
   findLatestDb,
   fmtTok,
-  load,
-  render,
-  workspacePath,
+  terminalText,
 } from '../sidecars/agy-lens/lib/context.mjs';
 import {
   defaultRoots,
@@ -74,7 +62,7 @@ function helpText(version) {
     '  --help, -h            Show this help message and exit',
     '  --version, -v         Show CLI version and exit',
     '  --json                Emit machine-readable JSON with zero ANSI codes',
-    '  --days <N>            History aggregation window in days (default: 365)',
+    '  --days <N>            History window in days, clamped to 1..3650 (default: 365)',
     '  --db <path>           Inspect a specific conversation SQLite database',
     '  --workspace <uri>     Workspace path or file:// URI for .agents/ detection',
     '  --no-color            Disable ANSI color output (also honors NO_COLOR)',
@@ -135,10 +123,11 @@ export function parseArgs(argv) {
 
     if (flag === '--days') {
       const { value, nextIndex } = readOptValue('--days', inlineVal, i);
-      if (!/^[1-9]\d*$/.test(value)) {
-        throw new Error(`Invalid value for --days: "${value}" (expected positive integer)`);
+      const days = Number(value);
+      if (!/^[+-]?\d+$/.test(value) || !Number.isSafeInteger(days)) {
+        throw new Error(`Invalid value for --days: "${value}" (expected a safe integer)`);
       }
-      args.days = Number.parseInt(value, 10);
+      args.days = Math.min(3650, Math.max(1, days));
       i = nextIndex;
       continue;
     }
@@ -180,23 +169,24 @@ function fmtPct(frac) {
 
 function formatPoolQuotaLine(p, indent = '  ') {
   const limits = Array.isArray(p.limits) ? p.limits : [];
+  const label = terminalText(p.label || p.id || '?').padEnd(24);
   if (limits.length > 1) {
     const parts = limits.map((l) => {
-      const kind = l.kind || 'limit';
-      return `${kind} ${fmtPct(l.remaining_fraction)}${l.reset_time ? ` (resets ${l.reset_time})` : ''}`;
+      const kind = terminalText(l.kind || 'limit');
+      return `${kind} ${fmtPct(l.remaining_fraction)}${l.reset_time ? ` (resets ${terminalText(l.reset_time)})` : ''}`;
     });
-    return `${indent}${String(p.label || p.id || '?').padEnd(24)} ${parts.join(' · ')}`;
+    return `${indent}${label} ${parts.join(' · ')}`;
   }
-  return `${indent}${String(p.label || p.id || '?').padEnd(24)} ${fmtPct(p.remaining_fraction).padStart(7)} remaining${p.reset_time ? ` · resets ${p.reset_time}` : ''}`;
+  return `${indent}${label} ${fmtPct(p.remaining_fraction).padStart(7)} remaining${p.reset_time ? ` · resets ${terminalText(p.reset_time)}` : ''}`;
 }
 
 function makeStyler(useColor) {
-  if (!useColor) return (_code, text) => String(text);
-  return (code, text) => `\x1b[${code}m${text}\x1b[0m`;
+  if (!useColor) return (_code, text) => terminalText(text);
+  return (code, text) => `\x1b[${code}m${terminalText(text)}\x1b[0m`;
 }
 
-function formatDbText(report, colorText) {
-  const lines = [colorText.trimEnd()];
+function formatDbText(report) {
+  const lines = [report.text.trimEnd()];
   if (report.session) {
     const s = report.session;
     const totalTok = (s.input || 0) + (s.output || 0) + (s.cache_read || 0);
@@ -218,8 +208,8 @@ function formatSummaryText({ version, geminiDir, pricingMeta, days, history, rep
   const c = makeStyler(useColor);
   const out = [];
   out.push(c('1;36', `Agy Lens v${version}`) + c('90', ' — Antigravity Local Usage Summary'));
-  out.push(`Gemini dir: ${geminiDir}`);
-  out.push(`Pricing:    ${pricingMeta.source}${pricingMeta.stale ? ' (stale)' : ''}`);
+  out.push(`Gemini dir: ${terminalText(geminiDir)}`);
+  out.push(`Pricing:    ${terminalText(pricingMeta.source)}${pricingMeta.stale ? ' (stale)' : ''}`);
 
   const all = history.totals?.all || { calls: 0, input: 0, output: 0, cache_read: 0, est_cost_usd: null };
   if (all.calls === 0 && !report) {
@@ -266,7 +256,7 @@ function formatSummaryText({ version, geminiDir, pricingMeta, days, history, rep
     out.push('');
     out.push(c('1', 'Top Models'));
     for (const m of history.by_model.slice(0, 8)) {
-      const label = m.display_name || modelLabel(m.model) || m.model;
+      const label = terminalText(m.display_name || modelLabel(m.model) || m.model);
       const tok = (m.input || 0) + (m.output || 0) + (m.cache_read || 0);
       out.push(
         `  ${label.padEnd(28)} ${String(m.calls).padStart(5)} calls  ${fmtTok(tok).padStart(7)} tok  ${fmtUsd(m.est_cost_usd)}`,
@@ -288,7 +278,7 @@ function formatSummaryText({ version, geminiDir, pricingMeta, days, history, rep
     out.push('');
     out.push(c('1', 'Latest Conversation'));
     const pctStr = Number.isFinite(report.used_pct) ? `${report.used_pct.toFixed(1)}%` : '—';
-    out.push(`  ${report.model} · ${fmtTok(report.used_tokens)}/${fmtTok(report.limit_tokens)} (${pctStr}) · id=${report.conversation_id}`);
+    out.push(`  ${terminalText(report.model)} · ${fmtTok(report.used_tokens)}/${fmtTok(report.limit_tokens)} (${pctStr}) · id=${terminalText(report.conversation_id)}`);
     if (report.speed?.avg_streaming_tps !== null && report.speed?.avg_streaming_tps !== undefined) {
       out.push(`  Speed: ${roundN(report.speed.avg_streaming_tps, 1)} tok/s avg (${report.speed.calls} gen(s))`);
     }
@@ -308,7 +298,7 @@ export async function runCliMain(argv = process.argv.slice(2)) {
   try {
     args = parseArgs(argv);
   } catch (err) {
-    process.stderr.write(`Error: ${err?.message || err}\nRun "agy-lens --help" for usage.\n`);
+    process.stderr.write(`Error: ${terminalText(err?.message || err)}\nRun "agy-lens --help" for usage.\n`);
     return 2;
   }
 
@@ -350,7 +340,7 @@ export async function runCliMain(argv = process.argv.slice(2)) {
       isFile = false;
     }
     if (!isFile) {
-      process.stderr.write(`Error: Conversation database not found: ${dbPath}\n`);
+      process.stderr.write(`Error: Conversation database not found: ${terminalText(dbPath)}\n`);
       return 1;
     }
 
@@ -370,6 +360,8 @@ export async function runCliMain(argv = process.argv.slice(2)) {
         dbPath,
         workspace: args.workspace,
         width,
+        color: useColor,
+        formatText: args.json ? String : terminalText,
         modelCatalogPath,
         pricingFile,
         subagentDbPaths,
@@ -377,7 +369,7 @@ export async function runCliMain(argv = process.argv.slice(2)) {
         enumMap,
       });
     } catch (err) {
-      process.stderr.write(`Error: Failed to inspect database: ${err?.message || err}\n`);
+      process.stderr.write(`Error: Failed to inspect database: ${terminalText(err?.message || err)}\n`);
       return 1;
     }
 
@@ -386,21 +378,7 @@ export async function runCliMain(argv = process.argv.slice(2)) {
       return 0;
     }
 
-    let textOut = report.text;
-    if (useColor) {
-      const [steps, gen] = await load(dbPath);
-      const catalog = loadModelCatalog(modelCatalogPath);
-      const cat = catalogEntry(modelId(gen), catalog) || {};
-      const limit = (Number(cat.maxTokens) || 0) || contextLimit(gen);
-      const st = collectStats(steps, gen, limit);
-      const model = cat.displayName || modelName(gen);
-      const ws = args.workspace && String(args.workspace).startsWith('file:')
-        ? workspacePath(args.workspace)
-        : (args.workspace || null);
-      const systemFiles = detectSystemFiles(homedir(), ws, 'antigravity', geminiDir);
-      textOut = render(st, model, systemFiles, width, true);
-    }
-    process.stdout.write(formatDbText(report, textOut));
+    process.stdout.write(formatDbText(report));
     return 0;
   }
 
@@ -517,7 +495,7 @@ if (isMainEntry()) {
       process.exitCode = code;
     },
     (err) => {
-      process.stderr.write(`Error: ${err?.message || err}\n`);
+      process.stderr.write(`Error: ${terminalText(err?.message || err)}\n`);
       process.exitCode = 1;
     },
   );

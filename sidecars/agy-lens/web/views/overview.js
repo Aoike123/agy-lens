@@ -361,6 +361,7 @@ export function showOverviewMessageHtml(key, args, t) {
 export function createOverviewController({
   pane,
   conversationId,
+  getConversationId = () => conversationId,
   getWorkspace,
   getTab,
   getHistoryLoader,
@@ -377,16 +378,20 @@ export function createOverviewController({
   let overviewMessage = null;
   let overviewBusy = false;
   let overviewSpin = false;
+  let inFlightKey = '';
+  let reqSeq = 0;
+  let pendingRefresh = null;
   let lastOverviewWeeklySig = '';
   let lastOverviewHistoryTry = 0;
   let lastOverviewQuotaTry = 0;
 
   function overviewWeeklySig() {
+    const activeId = getConversationId();
     const historyLoader = getHistoryLoader();
     const hd = historyLoader && historyLoader.data && !historyLoader.data.error ? historyLoader.data : null;
     const wv = (hd && hd.weekly_value_usd) || {};
-    const hc = hd && conversationId && Array.isArray(hd.by_conversation)
-      ? hd.by_conversation.find((c) => c && c.id === conversationId)
+    const hc = hd && activeId && Array.isArray(hd.by_conversation)
+      ? hd.by_conversation.find((c) => c && c.id === activeId)
       : null;
     const hcSig = hc ? `${num(hc.total && hc.total.calls)}:${num(hc.total && hc.total.est_cost_usd)}` : '';
     const valSig = `${knownQuotaPools(wv).map((k) => `${k}:${num(wv[k])}`).join(',')}|${hd && Array.isArray(hd.by_conversation) ? hd.by_conversation.length : 0}|${hcSig}`;
@@ -442,7 +447,7 @@ export function createOverviewController({
     ensureWeekly();
     const historyLoader = getHistoryLoader();
     const html = renderOverviewHtml(r, {
-      conversationId,
+      conversationId: getConversationId(),
       historyData: historyLoader ? historyLoader.data : null,
       openKeys,
       t: getT(),
@@ -475,13 +480,27 @@ export function createOverviewController({
 
   async function refresh({ force = false } = {}) {
     if (!force && (document.hidden || getTab() !== 'overview')) return;
-    if (overviewBusy) return;
+    const activeId = getConversationId();
+    const activeWs = getWorkspace();
+    const ctxKey = `${activeId}\0${activeWs}`;
+    if (overviewBusy) {
+      if (ctxKey !== inFlightKey) {
+        pendingRefresh = { force: Boolean(force || (pendingRefresh && pendingRefresh.force)) };
+        reqSeq += 1;
+      } else if (force) {
+        pendingRefresh = { force: true };
+      }
+      return;
+    }
+    inFlightKey = ctxKey;
+    const mySeq = ++reqSeq;
     overviewBusy = true;
     overviewSpin = force || (!report && !overviewMessage);
     if (force) lastJson = '';
     if (overviewSpin && onSpinChange) onSpinChange();
     try {
-      const data = await getJson('/api/report', { conversationId, workspace: getWorkspace() });
+      const data = await getJson('/api/report', { conversationId: activeId, workspace: activeWs });
+      if (mySeq !== reqSeq) return;
       if (data.error === 'no-conversation') return showMessage('noConversation');
       if (data.error === 'no-database') return showMessage('noDatabase');
       if (data.error) return showMessage('readFailed', data.message || data.error);
@@ -492,12 +511,19 @@ export function createOverviewController({
       overviewMessage = null;
       render(data);
     } catch {
+      if (mySeq !== reqSeq) return;
       const dot = pane.querySelector('.live');
       if (dot) dot.classList.remove('on');
     } finally {
+      inFlightKey = '';
       overviewBusy = false;
       overviewSpin = false;
       if (onSpinChange) onSpinChange();
+      if (pendingRefresh) {
+        const next = pendingRefresh;
+        pendingRefresh = null;
+        refresh(next);
+      }
     }
   }
 
@@ -509,7 +535,7 @@ export function createOverviewController({
     copy,
     isSpinning: () => overviewSpin,
     getReport: () => report,
-    resetCache: () => { lastJson = ''; },
+    resetCache: () => { lastJson = ''; reqSeq += 1; },
     ensureWeekly,
     syncWeekly,
   };

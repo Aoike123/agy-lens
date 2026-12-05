@@ -28,7 +28,7 @@ export const CLASS_IDS = [
 export const STAGE_IDS = ['starter-male', 'starter-female', 'mid', 'late'];
 
 export const CLASS_STAGES = Object.fromEntries(CLASS_IDS.map((id) => [
-  id, id === 'novice' ? ['starter-male', 'starter-female', 'late'] : ['mid', 'late'],
+  id, id === 'novice' ? ['starter-male', 'starter-female'] : ['mid', 'late'],
 ]));
 
 /** Stages that ship an idle loop (novice `late` is a growth plate without one). */

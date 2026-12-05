@@ -616,7 +616,8 @@ void main() {
 `;
 
 let sharedEngine = null;
-let webglBlocked = false;
+let lastWebglFailAt = 0;
+const WEBGL_RETRY_COOLDOWN_MS = 5000;
 
 function compileShader(gl, type, src) {
   const sh = gl.createShader(type);
@@ -692,13 +693,27 @@ function createGlContextOnCanvas(canvas) {
 }
 
 function getSharedEngine() {
-  if (webglBlocked || typeof document === 'undefined') return null;
+  if (typeof document === 'undefined') return null;
   if (sharedEngine && sharedEngine.gl && !sharedEngine.gl.isContextLost()) return sharedEngine;
+  if (lastWebglFailAt && Date.now() - lastWebglFailAt < WEBGL_RETRY_COOLDOWN_MS) return null;
   const canvas = document.createElement('canvas');
   canvas.width = 760;
   canvas.height = 950;
-  sharedEngine = createGlContextOnCanvas(canvas);
-  if (!sharedEngine) webglBlocked = true;
+  const eng = createGlContextOnCanvas(canvas);
+  if (!eng) {
+    lastWebglFailAt = Date.now();
+    sharedEngine = null;
+    return null;
+  }
+  canvas.addEventListener('webglcontextlost', (ev) => {
+    ev.preventDefault();
+    if (sharedEngine && sharedEngine.canvas === canvas) sharedEngine = null;
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    lastWebglFailAt = 0;
+  });
+  lastWebglFailAt = 0;
+  sharedEngine = eng;
   return sharedEngine;
 }
 
@@ -777,6 +792,11 @@ export function startPosterWebglLoop({
 
   const tick = (ts) => {
     if (stopped) return;
+    if (engine.gl && engine.gl.isContextLost()) {
+      stopped = true;
+      if (sharedEngine === engine) sharedEngine = null;
+      return;
+    }
     const dt = Math.min(80, Math.max(0, ts - lastTs));
     lastTs = ts;
     phase = (phase + dt / loopMs) % 1;

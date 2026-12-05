@@ -65,7 +65,7 @@ const missing = [];
 for (const cp of [...want].sort((a, b) => a - b)) {
   const g = (cp < 0x2e80 && latin && latin.glyphs.get(cp)) || zh.glyphs.get(cp) || (latin && latin.glyphs.get(cp));
   if (!g) {
-    if (cp >= 0x2e80 || (cp > 0x20 && cp < 0x7f)) missing.push(String.fromCodePoint(cp));
+    missing.push(String.fromCodePoint(cp));
     continue;
   }
   const rb = Math.ceil(g.w / 8) || 0;

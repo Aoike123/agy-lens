@@ -4,9 +4,9 @@
 // look for the pixel role card.
 
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
-import { writeJsonAtomic } from './pb.mjs';
+import { containedRealPath, writeJsonAtomic } from './pb.mjs';
 import { sanitizeNickname } from '../web/views/share-game.js';
 
 export const SHARE_PROFILE_VERSION = 1;
@@ -77,11 +77,13 @@ export function listShareAssets(artDir) {
 export function readShareAsset(artDir, relPath) {
   const rel = String(relPath || '');
   if (!ASSET_RE.test(rel)) return { error: 'bad_path' };
-  const root = resolve(artDir);
-  const abs = resolve(root, ...rel.split('/'));
-  if (!abs.startsWith(root + sep) || !existsSync(abs)) return { error: 'not_found' };
-  const data = readFileSync(abs).toString('base64');
-  return { path: rel, mime: MIME[extname(abs)] || 'application/octet-stream', data };
+  try {
+    const realAbs = containedRealPath(artDir, join(artDir, rel));
+    const data = readFileSync(realAbs).toString('base64');
+    return { path: rel, mime: MIME[extname(rel)] || 'application/octet-stream', data };
+  } catch {
+    return { error: 'not_found' };
+  }
 }
 
 // --- animated GIF & motion file OS file-clipboard bridge ---------------------------------
@@ -133,16 +135,25 @@ function defaultExecClipboard(spec) {
     if (spec.stdin !== undefined) {
       const child = spawn(spec.cmd, spec.args, { env: spec.env, stdio: ['pipe', 'ignore', 'pipe'], windowsHide: Boolean(spec.windowsHide) });
       let errText = '';
-      const timer = setTimeout(() => {
-        try { child.kill(); } catch { /* ignore */ }
-        rejectRun(new Error('Clipboard command timed out'));
-      }, 8000);
-      if (child.stderr) child.stderr.on('data', (c) => { errText += String(c); });
-      child.on('error', (err) => { clearTimeout(timer); rejectRun(err); });
-      child.on('close', (code) => {
+      let settled = false;
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        if (code === 0) resolveRun();
-        else rejectRun(new Error(errText.trim() || `Clipboard command exited with ${code}`));
+        if (err) rejectRun(err);
+        else resolveRun();
+      };
+      const stop = (err) => {
+        if (settled) return;
+        finish(err);
+        try { child.kill(); } catch { /* ignore */ }
+      };
+      const timer = setTimeout(() => stop(new Error('Clipboard command timed out')), 8000);
+      if (child.stderr) child.stderr.on('data', (c) => { errText += String(c); });
+      child.stdin.on('error', stop);
+      child.on('error', finish);
+      child.on('close', (code) => {
+        finish(code === 0 ? null : new Error(errText.trim() || `Clipboard command exited with ${code}`));
       });
       child.stdin.end(spec.stdin);
       return;

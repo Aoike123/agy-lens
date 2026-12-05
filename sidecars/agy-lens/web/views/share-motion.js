@@ -722,24 +722,32 @@ async function encodeViaMediaRecorder({
       if (f % 3 === 2) await new Promise((r) => setTimeout(r, 0));
     }
 
-    const stream = canvas.captureStream(0);
-    const track = stream.getVideoTracks()[0];
-    const chunks = [];
-    const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate });
-
-    const donePromise = new Promise((resolve, reject) => {
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-      };
-      recorder.onerror = (ev) => reject(ev.error || new Error('MediaRecorder error'));
-      recorder.onstop = () => resolve();
-    });
-
+    let stream = null;
+    let recorder = null;
     try {
+      stream = canvas.captureStream(0);
+      const track = stream.getVideoTracks()[0];
+      const chunks = [];
+      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate });
+
+      let recorderErr = null;
+      const donePromise = new Promise((resolve, reject) => {
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.onerror = (ev) => {
+          recorderErr = ev.error || new Error('MediaRecorder error');
+          reject(recorderErr);
+        };
+        recorder.onstop = () => resolve();
+      });
+      donePromise.catch(() => {});
+
       recorder.start();
       const stepMs = Math.max(16, Math.round(1000 / safeFps));
       for (let f = 0; f < bitmaps.length; f += 1) {
         checkAborted(signal);
+        if (recorderErr) throw recorderErr;
         ctx.clearRect(0, 0, outW, outH);
         ctx.drawImage(bitmaps[f], 0, 0, outW, outH);
         if (track && typeof track.requestFrame === 'function') track.requestFrame();
@@ -748,25 +756,28 @@ async function encodeViaMediaRecorder({
         }
         await new Promise((r) => setTimeout(r, stepMs));
       }
-      recorder.stop();
+      if (recorderErr) throw recorderErr;
+      if (recorder.state !== 'inactive') recorder.stop();
       await donePromise;
+
+      const blob = new Blob(chunks, { type: mimeType.split(';')[0] });
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      return {
+        bytes,
+        mime: mimeType.split(';')[0],
+        ext,
+        kind,
+      };
     } finally {
       try {
-        if (recorder.state !== 'inactive') recorder.stop();
+        if (recorder && recorder.state !== 'inactive') recorder.stop();
       } catch { /* ignore */ }
-      for (const trk of stream.getTracks()) {
-        try { trk.stop(); } catch { /* ignore */ }
+      if (stream) {
+        for (const trk of stream.getTracks()) {
+          try { trk.stop(); } catch { /* ignore */ }
+        }
       }
     }
-
-    const blob = new Blob(chunks, { type: mimeType.split(';')[0] });
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    return {
-      bytes,
-      mime: mimeType.split(';')[0],
-      ext,
-      kind,
-    };
   } finally {
     for (const bm of bitmaps) {
       if (bm && typeof bm.close === 'function') {

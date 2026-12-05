@@ -1,8 +1,8 @@
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { expandHome } from './pb.mjs';
+import { expandHome, replaceFile } from './pb.mjs';
 
 export function vaultDir(dataDir) {
   const raw = (process.env.AGY_LENS_VAULT_DIR || '').trim();
@@ -43,7 +43,7 @@ export function readJsonDurable(filePath, validate = null) {
     return { data: readJson(target, validate), source: 'primary', recovered: false };
   } catch (err) {
     if (err?.code === 'EISDIR') return { data: null, source: 'empty', recovered: false };
-    if (err?.code !== 'ENOENT' || existsSync(target)) quarantineCorruptFile(target);
+    if (err instanceof SyntaxError || err?.message === 'Invalid JSON data') quarantineCorruptFile(target);
   }
   for (let i = 1; i <= 3; i += 1) {
     const source = `bak${i}`;
@@ -52,19 +52,6 @@ export function readJsonDurable(filePath, validate = null) {
     } catch { /* try the next backup */ }
   }
   return { data: null, source: 'empty', recovered: false };
-}
-
-const transientRenameErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
-function replaceFile(from, to) {
-  for (let retries = 0; ; retries += 1) {
-    try {
-      renameSync(from, to);
-      return;
-    } catch (err) {
-      if (process.platform !== 'win32' || retries >= 3 || !transientRenameErrors.has(err.code)) throw err;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
-  }
 }
 
 export function writeJsonDurable(filePath, data, { backups = 3, minBackupIntervalMs = 3600_000 } = {}) {

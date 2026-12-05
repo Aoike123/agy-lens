@@ -24,11 +24,15 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          for f in bin/*.mjs scripts/*.mjs sidecars/agy-lens/*.mjs sidecars/agy-lens/lib/*.mjs sidecars/agy-lens/web/*.js sidecars/agy-lens/web/views/*.js; do
+          for f in bin/*.mjs scripts/*.mjs scripts/share-art/*.mjs sidecars/agy-lens/*.mjs sidecars/agy-lens/lib/*.mjs sidecars/agy-lens/web/*.js sidecars/agy-lens/web/views/*.js; do
             [ -f "$f" ] || continue
             echo "node --check $f"
             node --check "$f"
           done
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ -d tests ]; then node --test tests/*.test.mjs; fi
       - name: CLI help smoke check
         shell: bash
         run: node bin/cli.mjs --help
@@ -50,6 +54,9 @@ jobs:
             assert.equal(rp.name, 'agy-lens');
             assert.equal(sc.display_name, 'Agy Lens');
             assert.equal(sp.name, 'agy-lens-panel');
+            assert.ok(pj.version);
+            assert.equal(rp.version, pj.version);
+            assert.equal(sp.version, pj.version);
             assert.equal(Object.keys(rp.dependencies || {}).length, 0);
             assert.equal(Object.keys(sp.dependencies || {}).length, 0);
           "

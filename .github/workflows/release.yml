@@ -18,15 +18,28 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Validate release tag
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="$(node -p 'require("./plugin.json").version')"
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$TAG" != "v${VERSION}" ]]; then
+            echo "Expected release tag v${VERSION}, got ${GITHUB_REF_TYPE} ${TAG}" >&2
+            exit 1
+          fi
       - name: Syntax check
         shell: bash
         run: |
           shopt -s nullglob
-          for f in bin/*.mjs scripts/*.mjs sidecars/agy-lens/*.mjs sidecars/agy-lens/lib/*.mjs sidecars/agy-lens/web/*.js sidecars/agy-lens/web/views/*.js; do
+          for f in bin/*.mjs scripts/*.mjs scripts/share-art/*.mjs sidecars/agy-lens/*.mjs sidecars/agy-lens/lib/*.mjs sidecars/agy-lens/web/*.js sidecars/agy-lens/web/views/*.js; do
             [ -f "$f" ] || continue
             echo "node --check $f"
             node --check "$f"
           done
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ -d tests ]; then node --test tests/*.test.mjs; fi
       - name: CLI help smoke check
         shell: bash
         run: node bin/cli.mjs --help
@@ -44,6 +57,9 @@ jobs:
             assert.equal(rp.name, 'agy-lens');
             assert.equal(sc.display_name, 'Agy Lens');
             assert.equal(sp.name, 'agy-lens-panel');
+            assert.ok(pj.version);
+            assert.equal(rp.version, pj.version);
+            assert.equal(sp.version, pj.version);
           "
       - name: Build direct-install ZIP
         shell: bash
@@ -92,14 +108,16 @@ jobs:
             fs.writeFileSync("/tmp/release-notes.md", out.join("\n"), "utf8");
           ' "$VER" "$TAG"
       - name: Upload release assets
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          assets=(dist/agy-lens.zip "dist/agy-lens-${TAG}.zip" dist/SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           elif [ -s /tmp/release-notes.md ]; then
-            gh release create "$TAG" dist/* --title "${TAG} — Agy Lens (agy-lens)" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" "${assets[@]}" --title "${TAG} — Agy Lens (agy-lens)" --notes-file /tmp/release-notes.md
           else
-            gh release create "$TAG" dist/* --title "${TAG} — Agy Lens (agy-lens)" --generate-notes
+            gh release create "$TAG" "${assets[@]}" --title "${TAG} — Agy Lens (agy-lens)" --generate-notes
           fi

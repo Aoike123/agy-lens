@@ -1,6 +1,6 @@
 # 分享卡片像素素材工作流
 
-[横版街机素材提示词](share-art-prompts.md)是当前 Flow 出图入口。先审缓存炼金术士的全身侧面战姿，再与狂战士放进午夜观星台核对。十二座决斗场各画一张完整背景；研究所小镇另用斜俯视构图。角色动作与 VS 图附上本轮已验收的职业母版。
+[横版街机素材提示词](share-art-prompts.md)是当前 Flow 出图入口。先审缓存炼金术士的全身侧面战姿，再与狂战士放进午夜观星台核对。十座决斗场各画一张完整背景；研究所小镇另用斜俯视构图。角色动作与 VS 图附上本轮已验收的职业母版。
 
 ## 生成与验收
 
@@ -50,7 +50,7 @@ Python 工具依赖见 `scripts/share-art/requirements.txt`；`import-idle-mp4.p
 | 光照 | 启用重新打光时，统一光源左上：上、左内缘提亮一级，右上内缘加边缘光，下内缘和脚底压暗一级。特效不重新打光。 |
 | 背景与图块 | 逐块取 OKLab 均值锁到调色板；背景在同一色阶相邻两级间做 4×4 有序抖动，图块不抖动。 |
 
-素材尺寸与处理方式见 `scripts/share-art/build.mjs` 的 `NAMED_SPECS` 和 `ASSET_SPECS`；场景拼合坐标见同文件的 `SCENES`，会随素材一起写进 `share-assets.js`。
+素材尺寸与处理方式见 `scripts/share-art/build.mjs` 的 `NAMED_SPECS` 和 `ASSET_SPECS`，场景拼合坐标见同文件的 `SCENES`。运行时由 sidecar 的 `lib/share-assets.mjs` 读取随包素材，通过 `GET /api/share-asset` 提供给面板。需要单独导出 JavaScript 模块时，可在 `--shade` 后加上 `--module-out <文件路径>`。
 
 ## 角色成长形态
 
