@@ -7,3 +7,4 @@ art-out/
 art-raw/
 art-review/
 __pycache__/
+.frontbuild/
