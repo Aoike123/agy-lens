@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { bundleWebApp } from '../sidecars/agy-lens/lib/web-bundle.mjs';
 import { getJson, makeLoader, postJson } from '../sidecars/agy-lens/web/format.js';
 import { createTranslator, normalizeLang } from '../sidecars/agy-lens/web/i18n.js';
-import { renderCleanupDialogHtml } from '../sidecars/agy-lens/web/views/cleanup.js';
+import { renderCleanupViewHtml } from '../sidecars/agy-lens/web/views/cleanup.js';
 import { createOverviewController } from '../sidecars/agy-lens/web/views/overview.js';
 import { createQuotaController, renderQuotaHtml } from '../sidecars/agy-lens/web/views/quota.js';
 import { CLASS_STAGES } from '../sidecars/agy-lens/web/views/share-game.js';
@@ -700,31 +700,36 @@ test('renderQuotaHtml displays floating_reset full weekly pool as pending start 
   assert.ok(html.includes('data-reset=""'));
 });
 
-test('renderCleanupDialogHtml renders live conversations, disabled current conversation, orphan card, and default-off ledger purge', () => {
+test('renderCleanupViewHtml renders search, sort, presets, project chips, custom checkboxes, switch options, and escapes untrusted strings', () => {
   const t = createTranslator('en');
-  const html = renderCleanupDialogHtml({
+  const html = renderCleanupViewHtml({
     loading: false,
     error: '',
     projectFilter: 'all',
+    sourceFilter: 'all',
+    sort: 'recent',
+    searchQuery: '',
+    activePreset: '',
+    limit: 16,
     selectedIds: new Set(['conv-old']),
     includeAgyHub: true,
     includeBackendSessions: true,
     includeOrphanHubRuns: false,
     purgeUsageLedger: false,
     previewLoading: false,
-    confirming: false,
+    confirming: true,
     executing: false,
     summary: {
       conversations: [
-        { id: 'conv-cur', title: 'Active Chat', is_current: true, subagents: 0, agy_hub_runs: 0, total_bytes: 1024 },
-        { id: 'conv-old', title: 'Old Chat', is_current: false, subagents: 2, agy_hub_runs: 3, total_bytes: 20480 },
+        { id: 'conv-cur', title: 'Active Chat', project_id: 'p1', project_name: 'proj-one', source: 'desktop', is_current: true, subagents: 0, agy_hub_runs: 0, total_bytes: 1024, last_at: '2026-12-06T00:00:00Z' },
+        { id: 'conv-old', title: 'Old <img src=x onerror=alert(1)> Chat', project_id: 'p2', project_name: 'proj-<b>two</b>', source: 'cli', is_current: false, subagents: 2, agy_hub_runs: 3, total_bytes: 20480, last_at: '2026-12-01T00:00:00Z' },
       ],
       orphans: {
         count: 4,
         protected_count: 0,
         total_bytes: 40960,
         backend_sessions_count: 2,
-        items: [{ run_id: 'r1', title: 'Orphan run', backend: 'codex', bytes: 40960, running: false }],
+        items: [{ run_id: 'r1', title: 'Orphan <script>run</script>', backend: 'codex', bytes: 40960, running: false }],
       },
     },
     preview: {
@@ -733,10 +738,19 @@ test('renderCleanupDialogHtml renders live conversations, disabled current conve
       agy_hub: { deletable_runs_count: 3, protected_runs_count: 0, backend_sessions_count: 1 },
       total_freed_bytes: 20480,
     },
-  }, { t, lang: 'en' });
-  assert.match(html, /data-cleanup-conv-id="conv-cur" disabled/);
-  assert.match(html, /data-cleanup-conv-id="conv-old" checked/);
+  }, { openKeys: new Set(['cleanup:opts']), t, lang: 'en' });
+  assert.match(html, /class="search-input"/);
+  assert.match(html, /data-csort="recent"/);
+  assert.match(html, /data-cleanup-preset="d7"/);
+  assert.match(html, /data-cproj="p1"/);
+  assert.doesNotMatch(html, /<select\b/);
+  assert.match(html, /class="chk" data-cleanup-conv-id="conv-cur" disabled/);
+  assert.match(html, /class="chk" data-cleanup-conv-id="conv-old" checked/);
   assert.match(html, /data-cleanup-orphans/);
-  assert.match(html, /data-cleanup-opt="purgeUsageLedger">/);
-  assert.doesNotMatch(html, /data-cleanup-opt="purgeUsageLedger" checked/);
+  assert.match(html, /class="switch-track"/);
+  assert.match(html, /aria-checked="false"[^>]*data-cleanup-opt="purgeUsageLedger"/);
+  assert.match(html, /data-cleanup-confirm-exec/);
+  assert.ok(!html.includes('<img src=x onerror=alert(1)>'));
+  assert.ok(!html.includes('<b>two</b>'));
+  assert.ok(!html.includes('<script>run</script>'));
 });

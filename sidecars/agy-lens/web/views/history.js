@@ -49,7 +49,7 @@ import {
   withSubtree,
 } from '../format.js';
 import { openShareCardModal, refreshShareCardModal } from './share-card.js';
-import { CLEANUP_ICON, openCleanupModal, refreshCleanupModal } from './cleanup.js';
+import { CLEANUP_ICON, createCleanupController } from './cleanup.js';
 
 const HEAT_ALL_MIN_WEEKS = 26;
 const HEAT_ALL_MAX_WEEKS = 52;
@@ -776,6 +776,25 @@ export function createHistoryController({
   let pricingNoticeTimer = null;
   let lastQuotaWeeklySig = '';
 
+  const cleanup = createCleanupController({
+    pane,
+    openKeys,
+    getHistoryView: () => historyView,
+    getConversationId,
+    getJson,
+    postJson,
+    getT,
+    getLang,
+    keepScroll,
+    onNeedFullPaint: () => {
+      if (historyView === 'cleanup') paint();
+    },
+    onBusyChange,
+    onCleaned: () => {
+      loader.load({ refresh: true, silent: true });
+    },
+  });
+
   function historyMetaHtml(data, manualLoading) {
     const t = getT();
     const lang = getLang();
@@ -806,8 +825,7 @@ export function createHistoryController({
       const on = k === historyView;
       return `<button class="seg-btn" type="button" role="tab" data-hview="${k}" aria-selected="${on}" tabindex="${on ? 0 : -1}">${esc(t('hviews')[k])}</button>`;
     }).join('');
-    const cleanBtn = `<button type="button" class="cleanup-trigger-btn" data-open-cleanup title="${esc(t('cleanupBtnTip'))}">${CLEANUP_ICON}<span>${esc(t('cleanupBtn'))}</span></button>`;
-    return `<div class="hnav-row"><div class="seg" role="tablist" aria-label="${esc(t('hviewAria'))}">${btns}</div>${cleanBtn}</div>`;
+    return `<div class="seg" role="tablist" aria-label="${esc(t('hviewAria'))}">${btns}</div>`;
   }
 
   function totalsHero(data) {
@@ -1156,6 +1174,17 @@ export function createHistoryController({
   }
 
   function onSilent(data) {
+    if (historyView === 'cleanup') {
+      setMeta('history', historyMetaHtml(data, false), historyMetaTip(data));
+      const src = pane.querySelector('#history-sources');
+      if (src) src.textContent = historySourcesText(data);
+      const meta = pane.querySelector('#history-meta');
+      if (meta) {
+        meta.innerHTML = historyMetaHtml(data, false);
+        meta.title = historyMetaTip(data);
+      }
+      return;
+    }
     const nextProjSig = listProjectOptions(data, getT()).map((o) => o.key).join('\0');
     if (historyView === 'list' && pane.querySelector('#history-search') && pane.querySelector('#history-list-body') && hasCliSources(data) === listHasCli && nextProjSig === listProjectSig) {
       setMeta('history', historyMetaHtml(data, false), historyMetaTip(data));
@@ -1183,6 +1212,28 @@ export function createHistoryController({
   function paint() {
     const t = getT();
     const { data, loading, manual, error } = loader;
+    if (historyView === 'cleanup' && !error && !(data && data.error)) {
+      cleanup.ensureLoaded();
+      const inp = pane.querySelector('#cleanup-search');
+      const focused = inp && document.activeElement === inp;
+      const selStart = focused ? inp.selectionStart : null;
+      const selEnd = focused ? inp.selectionEnd : null;
+      const foot = data
+        ? `<footer id="history-footer"><span id="history-sources">${esc(historySourcesText(data))}</span><span id="history-meta" class="num" title="${esc(historyMetaTip(data))}">${historyMetaHtml(data, loading && manual)}</span></footer>`
+        : '';
+      const body = `${historySubNav()}${cleanup.renderHtml()}${foot}`;
+      keepScroll(() => { pane.innerHTML = body; });
+      if (focused) {
+        const next = pane.querySelector('#cleanup-search');
+        if (next) {
+          next.focus();
+          if (selStart != null && selEnd != null) {
+            try { next.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+          }
+        }
+      }
+      return;
+    }
     let body = '';
     if (error) {
       body = `${errorBox(t('requestFailed'), error)}<div class="guide-acts"><button type="button" class="guide-btn" data-retry="history">${esc(t('retry'))}</button></div>`;
@@ -1249,6 +1300,7 @@ export function createHistoryController({
     if (!HISTORY_VIEWS.includes(next) || next === historyView) return;
     historyView = next;
     store.set('ctx.historyView', historyView);
+    if (historyView === 'cleanup') cleanup.ensureLoaded();
     paint();
     if (focusBtn) {
       const btn = pane.querySelector(`.seg-btn[data-hview="${historyView}"]`);
@@ -1412,21 +1464,18 @@ export function createHistoryController({
 
   function openCleanup(convId = null) {
     if (!postJson) return;
-    openCleanupModal({
-      initialConversationIds: convId ? [convId] : [],
-      currentConversationId: getConversationId(),
-      getJson,
-      postJson,
-      getT,
-      getLang,
-      onCleaned: () => {
-        loader.load({ refresh: true, silent: false });
-      },
-    });
+    historyView = 'cleanup';
+    store.set('ctx.historyView', 'cleanup');
+    cleanup.preselect(convId);
+    paint();
   }
 
-  function refreshCleanup() {
-    refreshCleanupModal();
+  function refreshCleanup({ reload = false } = {}) {
+    if (reload && historyView === 'cleanup') {
+      cleanup.reload();
+      return;
+    }
+    cleanup.refreshView();
   }
 
   return {
@@ -1455,6 +1504,7 @@ export function createHistoryController({
     refreshShareCard,
     openCleanup,
     refreshCleanup,
+    isCleanupBusy: () => cleanup.isBusy(),
     getSearchQuery: () => searchQuery,
   };
 }

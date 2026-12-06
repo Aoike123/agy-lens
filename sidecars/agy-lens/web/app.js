@@ -423,7 +423,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const busy = Boolean(
         (tab === 'overview' && overview && overview.isSpinning())
         || (tab === 'quota' && quota && quota.loader.loading)
-        || (tab === 'history' && history && history.loader.loading),
+        || (tab === 'history' && history && (history.loader.loading || (history.isCleanupBusy && history.isCleanupBusy()))),
       );
       btn.classList.toggle('busy', busy);
       btn.setAttribute('aria-busy', String(busy));
@@ -633,6 +633,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       } else {
         history.clearPricingNotice();
         history.loader.load({ refresh: true, silent: false });
+        history.refreshCleanup({ reload: true });
         ensureQuotaForHistory(true);
       }
     });

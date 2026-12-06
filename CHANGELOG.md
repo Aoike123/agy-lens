@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.10.1] - 2026-12-06
+
+### Changed
+
+- **Embedded native cleanup subview inside History tab** (`sidecars/agy-lens/web/{app,format,i18n}.js`, `sidecars/agy-lens/web/styles.css`, `sidecars/agy-lens/web/views/{cleanup,history}.js`, `tests/frontend-hardening.test.mjs`): replaced the standalone modal overlay with a 4th subview (`Clean up` / `清理历史`) in the full-width `.seg` bar, reusing `.search-box`, `.fchip` sort/source/preset filters, `.filters.proj-filters` project chips, collapsible `.cleanup-opts` with `.switch-track` toggles, `.conv-list` + `.quiet-btn` pagination, custom dark `.chk` checkboxes, a sticky `.cleanup-dock` live space preview & two-step confirmation bar, and silent-poll protection during active cleanup interactions; updated frontend hardening tests to verify `renderCleanupViewHtml`.
+
 ## [2.10.0] - 2026-12-06
 
 ### Added
