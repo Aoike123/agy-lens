@@ -1079,6 +1079,25 @@ export function normalizeObservations(rawObs, resetMs) {
     });
 }
 
+function isZeroUsageCycle(c) {
+  if (!c || typeof c !== 'object' || c.saturated) return false;
+  if (typeof c.used_fraction === 'number' && c.used_fraction > 1e-6) return false;
+  if (typeof c.remaining_fraction === 'number' && c.remaining_fraction < 1 - 1e-6) return false;
+  if (c.peak_unsaturated && typeof c.peak_unsaturated.used_fraction === 'number' && c.peak_unsaturated.used_fraction > 1e-6) {
+    return false;
+  }
+  if (Array.isArray(c.observations)) {
+    for (const obs of c.observations) {
+      if (!obs || typeof obs !== 'object') continue;
+      const u = typeof obs.used_fraction === 'number'
+        ? obs.used_fraction
+        : (typeof obs.remaining_fraction === 'number' ? 1 - obs.remaining_fraction : 0);
+      if (Number.isFinite(u) && u > 1e-6) return false;
+    }
+  }
+  return true;
+}
+
 function normalizeCycleEntry(raw, ledgerVersion = QUOTA_CYCLES_VERSION) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const resetMs = Date.parse(raw.reset_time);
@@ -1131,7 +1150,7 @@ function normalizeCycleEntry(raw, ledgerVersion = QUOTA_CYCLES_VERSION) {
       ];
   const observations = normalizeObservations(obsSeed, resetMs);
 
-  return {
+  const entry = {
     cycle_start: cycleStart,
     cycle_start_source: cycleStartSource,
     cycle_duration_ms: cycleDurationMs,
@@ -1148,6 +1167,10 @@ function normalizeCycleEntry(raw, ledgerVersion = QUOTA_CYCLES_VERSION) {
     plan: typeof raw.plan === 'string' && raw.plan ? raw.plan : null,
     tier: typeof raw.tier === 'string' && raw.tier ? raw.tier : null,
   };
+  if (raw.floating_reset && isZeroUsageCycle(entry)) {
+    entry.floating_reset = true;
+  }
+  return entry;
 }
 
 function sortPoolCycles(list) {
@@ -1156,9 +1179,52 @@ function sortPoolCycles(list) {
 
 export function relinkPoolCycles(list) {
   if (!Array.isArray(list) || !list.length) return [];
-  const asc = list
+  const rawAsc = list
     .map((c) => ({ ...c }))
     .sort((a, b) => Date.parse(a.reset_time) - Date.parse(b.reset_time));
+  // Collapse phantom zero-usage cycles produced when reset_time slides forward
+  // before any quota is actually consumed, while preserving genuinely expired ones.
+  const asc = [];
+  for (let i = 0; i < rawAsc.length; i += 1) {
+    const cur = rawAsc[i];
+    if (!isZeroUsageCycle(cur)) delete cur.floating_reset;
+    if (i < rawAsc.length - 1 && isZeroUsageCycle(cur)) {
+      const next = rawAsc[i + 1];
+      const curResetMs = Date.parse(cur.reset_time);
+      const nextFirstMs = Date.parse(next.first_seen_at);
+      const nextStartMs = next.cycle_start ? Date.parse(next.cycle_start) : NaN;
+      const curEndMs = cur.ended_at ? Date.parse(cur.ended_at) : NaN;
+      const supersededBeforeExpiry = Number.isFinite(curResetMs) && (
+        (Number.isFinite(nextFirstMs) && nextFirstMs < curResetMs - RESET_MATCH_TOLERANCE_MS)
+        || (Number.isFinite(nextStartMs) && nextStartMs < curResetMs - RESET_MATCH_TOLERANCE_MS)
+        || (Number.isFinite(curEndMs) && curEndMs < curResetMs - RESET_MATCH_TOLERANCE_MS)
+      );
+      if (supersededBeforeExpiry) {
+        const prev = asc.at(-1);
+        if (prev) {
+          const curBoundaryMs = cur.cycle_start ? Date.parse(cur.cycle_start) : Date.parse(cur.first_seen_at);
+          const prevResetMs = Date.parse(prev.reset_time);
+          const prevStartMs = prev.cycle_start ? Date.parse(prev.cycle_start) : NaN;
+          const prevObsMs = Date.parse(prev.observed_at);
+          const prevEndMs = prev.ended_at ? Date.parse(prev.ended_at) : NaN;
+          if (
+            Number.isFinite(curBoundaryMs)
+            && Number.isFinite(prevResetMs)
+            && curBoundaryMs < prevResetMs - RESET_MATCH_TOLERANCE_MS
+            && (!Number.isFinite(prevStartMs) || curBoundaryMs > prevStartMs)
+            && (!Number.isFinite(prevObsMs) || curBoundaryMs >= prevObsMs - RESET_MATCH_TOLERANCE_MS)
+          ) {
+            prev.ended_at = new Date(Number.isFinite(prevEndMs) ? Math.min(prevEndMs, curBoundaryMs) : curBoundaryMs).toISOString();
+          }
+        }
+        if (isZeroUsageCycle(next) && Date.parse(next.reset_time) > curResetMs + RESET_MATCH_TOLERANCE_MS) {
+          next.floating_reset = true;
+        }
+        continue;
+      }
+    }
+    asc.push(cur);
+  }
   let refDurMs = null;
   for (let i = 1; i < asc.length; i += 1) {
     const prev = asc[i - 1];
@@ -1315,6 +1381,45 @@ export function mergeQuotaObservation(ledger, quotaResult) {
     const ex = list.find((c) => Math.abs(Date.parse(c.reset_time) - resetMs) <= RESET_MATCH_TOLERANCE_MS);
 
     if (!ex) {
+      let latest = null;
+      let latestResetMs = -Infinity;
+      for (const c of list) {
+        const rMs = Date.parse(c.reset_time);
+        if (Number.isFinite(rMs) && rMs > latestResetMs) {
+          latestResetMs = rMs;
+          latest = c;
+        }
+      }
+      const latestFirstMs = latest ? Date.parse(latest.first_seen_at) : NaN;
+      if (
+        latest
+        && isZeroUsageCycle(latest)
+        && Number.isFinite(latestResetMs)
+        && fetchedMs < latestResetMs
+        && resetMs > latestResetMs
+        && (!Number.isFinite(latestFirstMs) || effObsMs >= latestFirstMs - RESET_MATCH_TOLERANCE_MS)
+      ) {
+        latest.cycle_start = null;
+        latest.cycle_start_source = 'unknown';
+        latest.cycle_duration_ms = null;
+        latest.ended_at = null;
+        latest.reset_time = resetIso;
+        latest.first_seen_at = effObsIso;
+        latest.observed_at = effObsIso;
+        latest.remaining_fraction = rem;
+        latest.used_fraction = used;
+        latest.saturated = sat;
+        latest.obs_count = 1;
+        latest.peak_unsaturated = (!sat && used >= 0.01) ? { observed_at: effObsIso, remaining_fraction: rem, used_fraction: used } : null;
+        latest.observations = [{ observed_at: effObsIso, remaining_fraction: rem, used_fraction: used }];
+        if (!sat && used <= 1e-6) latest.floating_reset = true;
+        else delete latest.floating_reset;
+        if (plan) latest.plan = plan;
+        if (tier) latest.tier = tier;
+        next.pools[pool] = relinkPoolCycles(list);
+        changed = true;
+        continue;
+      }
       list.push({
         cycle_start: null,
         cycle_start_source: 'unknown',
@@ -1335,6 +1440,11 @@ export function mergeQuotaObservation(ledger, quotaResult) {
       next.pools[pool] = relinkPoolCycles(list);
       changed = true;
       continue;
+    }
+
+    if (ex.floating_reset && (used > 1e-6 || sat || ex.used_fraction > 1e-6 || ex.saturated)) {
+      delete ex.floating_reset;
+      changed = true;
     }
 
     let needRelink = false;
@@ -1488,10 +1598,27 @@ export function loadQuotaCycles(quotaCyclesPath, quotaRawPath = null) {
   return ledger;
 }
 
+function countPoolCycles(payload) {
+  if (!payload || typeof payload !== 'object' || !payload.pools || typeof payload.pools !== 'object') return 0;
+  let total = 0;
+  for (const list of Object.values(payload.pools)) {
+    if (Array.isArray(list)) total += list.length;
+  }
+  return total;
+}
+
 export function recordQuotaCycles(quotaCyclesPath, quotaResult) {
+  let rawCount = null;
+  if (quotaCyclesPath) {
+    try {
+      const { data, source } = readJsonDurable(quotaCyclesPath, isValidQuotaCyclesPayload);
+      if (source !== 'empty' && data) rawCount = countPoolCycles(data);
+    } catch { /* loadQuotaCycles handles error logging */ }
+  }
   const current = loadQuotaCycles(quotaCyclesPath, null);
+  const healed = rawCount !== null && rawCount !== countPoolCycles(current);
   const { ledger, changed } = mergeQuotaObservation(current, quotaResult);
-  if (changed && quotaCyclesPath) {
+  if ((changed || healed) && quotaCyclesPath) {
     try {
       writeJsonDurable(quotaCyclesPath, ledger);
     } catch (err) {
@@ -1580,7 +1707,20 @@ export async function fetchQuota(optsOrForceRaw = {}) {
     result.error = 'unavailable';
     result.message = 'The language server did not report any model quota.';
   } else if (quotaCyclesPath && result.weekly && Object.keys(result.weekly).length > 0) {
-    recordQuotaCycles(quotaCyclesPath, result);
+    const ledger = recordQuotaCycles(quotaCyclesPath, result);
+    for (const pool of result.pools) {
+      if (!pool || pool.kind === 'tab' || !pool.category || pool.category === 'tab') continue;
+      const latest = ledger?.pools?.[pool.category]?.[0];
+      if (!latest?.floating_reset || !isZeroUsageCycle(latest)) continue;
+      for (const lim of pool.limits || []) {
+        if (lim && lim.kind === 'weekly' && typeof lim.remaining_fraction === 'number' && lim.remaining_fraction >= 1 - 1e-6) {
+          lim.floating_reset = true;
+        }
+      }
+      if (result.weekly[pool.category] && typeof result.weekly[pool.category].remaining_fraction === 'number' && result.weekly[pool.category].remaining_fraction >= 1 - 1e-6) {
+        result.weekly[pool.category].floating_reset = true;
+      }
+    }
   }
   return result;
 }

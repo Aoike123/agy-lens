@@ -17,11 +17,24 @@ import { buildModelCatalog, isValidPoolSlug, writeModelCatalog } from '../sideca
 import { CACHE_VERSION, findSubagentDbs, findSubagentSources, scan } from '../sidecars/agy-lens/lib/history.mjs';
 import { encodeVarint, writeJsonAtomic } from '../sidecars/agy-lens/lib/pb.mjs';
 import { fetchHttpsJson } from '../sidecars/agy-lens/lib/pricing.mjs';
-import { lsRequest, parseQuotaSummary } from '../sidecars/agy-lens/lib/quota.mjs';
+import {
+  lsRequest,
+  mergeQuotaObservation,
+  normalizeQuotaCycles,
+  parseQuotaSummary,
+  recordQuotaCycles,
+} from '../sidecars/agy-lens/lib/quota.mjs';
 import { readShareAsset } from '../sidecars/agy-lens/lib/share-assets.mjs';
 import { installReleaseUpdate } from '../sidecars/agy-lens/lib/updater.mjs';
 import { readJsonDurable } from '../sidecars/agy-lens/lib/vault.mjs';
-import { conversationRequest, loadWakeState, setPoolAutoWake, wakePoolCycle } from '../sidecars/agy-lens/lib/wake.mjs';
+import {
+  conversationRequest,
+  isPoolActivelyRunning,
+  isPoolPendingStart,
+  loadWakeState,
+  setPoolAutoWake,
+  wakePoolCycle,
+} from '../sidecars/agy-lens/lib/wake.mjs';
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), 'agy-lens-test-'));
@@ -663,4 +676,126 @@ test('CLI summary and --db clean terminal text while --json retains the original
     assert.match(output, /TestModel ?Name/);
     assert.doesNotMatch(output, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
   }
+});
+
+test('sliding zero-usage reset_time collapses into one floating cycle until first consumption', () => {
+  let ledger = mergeQuotaObservation(null, {
+    fetched_at: '2026-12-01T06:08:00.000Z',
+    weekly: { gemini: { remaining_fraction: 0.5, reset_time: '2026-12-08T06:08:20.000Z' } },
+  }).ledger;
+
+  // Early reset followed by 3 polls where reset_time slides forward by ~5m with 100% remaining
+  for (const [fetchedAt, resetAt] of [
+    ['2026-12-05T22:01:07.000Z', '2026-12-12T22:00:06.000Z'],
+    ['2026-12-05T22:06:22.000Z', '2026-12-12T22:05:22.000Z'],
+    ['2026-12-05T22:11:37.000Z', '2026-12-12T22:10:37.000Z'],
+  ]) {
+    ledger = mergeQuotaObservation(ledger, {
+      fetched_at: fetchedAt,
+      weekly: { gemini: { remaining_fraction: 1, reset_time: resetAt } },
+    }).ledger;
+  }
+
+  assert.equal(ledger.pools.gemini.length, 2);
+  assert.equal(ledger.pools.gemini[0].floating_reset, true);
+  assert.equal(ledger.pools.gemini[0].reset_time, '2026-12-12T22:10:37.000Z');
+  assert.equal(ledger.pools.gemini[1].ended_at, '2026-12-05T22:00:06.000Z');
+
+  // First usage arrives with another slight reset_time shift -> locks the same cycle and clears floating_reset
+  ledger = mergeQuotaObservation(ledger, {
+    fetched_at: '2026-12-05T22:19:52.000Z',
+    weekly: { gemini: { remaining_fraction: 0.998, reset_time: '2026-12-12T22:16:54.000Z' } },
+  }).ledger;
+
+  assert.equal(ledger.pools.gemini.length, 2);
+  assert.equal(ledger.pools.gemini[0].floating_reset, undefined);
+  assert.equal(ledger.pools.gemini[0].reset_time, '2026-12-12T22:16:54.000Z');
+  assert.equal(ledger.pools.gemini[1].ended_at, '2026-12-05T22:00:06.000Z');
+});
+
+test('normalizeQuotaCycles prunes consecutive zero-usage phantom cycles but keeps genuinely expired ones', () => {
+  const raw = {
+    version: 2,
+    pools: {
+      gemini: [
+        {
+          reset_time: '2026-12-19T00:00:00.000Z',
+          first_seen_at: '2026-12-12T00:05:00.000Z',
+          observed_at: '2026-12-12T00:05:00.000Z',
+          remaining_fraction: 0.95,
+          used_fraction: 0.05,
+        },
+        // Genuinely expired zero-usage cycle: next.first_seen_at (Dec 12) >= cur.reset_time (Dec 11)
+        {
+          reset_time: '2026-12-11T00:00:00.000Z',
+          first_seen_at: '2026-12-04T00:05:00.000Z',
+          observed_at: '2026-12-04T00:05:00.000Z',
+          remaining_fraction: 1,
+          used_fraction: 0,
+        },
+        // Two 5-minute sliding phantom cycles inside Nov 25 -> Dec 2 window (expired before Dec 4)
+        {
+          reset_time: '2026-12-02T00:05:00.000Z',
+          first_seen_at: '2026-11-25T00:06:00.000Z',
+          observed_at: '2026-11-25T00:06:00.000Z',
+          remaining_fraction: 1,
+          used_fraction: 0,
+        },
+        {
+          reset_time: '2026-12-02T00:00:00.000Z',
+          first_seen_at: '2026-11-25T00:01:00.000Z',
+          observed_at: '2026-11-25T00:01:00.000Z',
+          remaining_fraction: 1,
+          used_fraction: 0,
+        },
+      ],
+    },
+  };
+  const norm = normalizeQuotaCycles(raw);
+  assert.deepEqual(
+    norm.pools.gemini.map((c) => c.reset_time),
+    ['2026-12-19T00:00:00.000Z', '2026-12-11T00:00:00.000Z', '2026-12-02T00:05:00.000Z'],
+  );
+  assert.equal(norm.pools.gemini[2].floating_reset, true);
+});
+
+test('recordQuotaCycles persists healed ledger when phantom cycles are pruned', (t) => {
+  const file = join(tempDir(t), 'quota-cycles.json');
+  writeJsonAtomic(file, {
+    version: 2,
+    pools: {
+      gemini: [
+        {
+          reset_time: '2026-12-12T22:05:22.000Z',
+          first_seen_at: '2026-12-05T22:06:22.000Z',
+          observed_at: '2026-12-05T22:06:22.000Z',
+          remaining_fraction: 1,
+          used_fraction: 0,
+        },
+        {
+          reset_time: '2026-12-12T22:00:06.000Z',
+          first_seen_at: '2026-12-05T22:01:07.000Z',
+          observed_at: '2026-12-05T22:01:07.000Z',
+          remaining_fraction: 1,
+          used_fraction: 0,
+        },
+      ],
+    },
+  });
+  recordQuotaCycles(file, {
+    fetched_at: '2026-12-05T22:06:22.000Z',
+    weekly: { gemini: { remaining_fraction: 1, reset_time: '2026-12-12T22:05:22.000Z' } },
+  });
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.pools.gemini.length, 1);
+  assert.equal(saved.pools.gemini[0].floating_reset, true);
+});
+
+test('wake treats floating_reset pools as pending start and not actively running', () => {
+  const floatingPool = {
+    category: 'gemini',
+    limits: [{ kind: 'weekly', remaining_fraction: 1, reset_time: '2026-12-12T22:05:22.000Z', floating_reset: true }],
+  };
+  assert.equal(isPoolPendingStart(floatingPool), true);
+  assert.equal(isPoolActivelyRunning(floatingPool, Date.parse('2026-12-06T00:00:00.000Z')), false);
 });

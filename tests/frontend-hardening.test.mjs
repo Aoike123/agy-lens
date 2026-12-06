@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { bundleWebApp } from '../sidecars/agy-lens/lib/web-bundle.mjs';
 import { getJson, makeLoader, postJson } from '../sidecars/agy-lens/web/format.js';
 import { createTranslator, normalizeLang } from '../sidecars/agy-lens/web/i18n.js';
+import { renderCleanupDialogHtml } from '../sidecars/agy-lens/web/views/cleanup.js';
 import { createOverviewController } from '../sidecars/agy-lens/web/views/overview.js';
 import { createQuotaController, renderQuotaHtml } from '../sidecars/agy-lens/web/views/quota.js';
 import { CLASS_STAGES } from '../sidecars/agy-lens/web/views/share-game.js';
@@ -260,7 +261,7 @@ test('share-game novice stages exclude unreachable late stage', () => {
 test('web-bundle bundles all web js modules and executes cleanly in VM', () => {
   const webDir = resolve('sidecars/agy-lens/web');
   const onDisk = collectJsFiles(webDir);
-  assert.equal(onDisk.length, 17);
+  assert.equal(onDisk.length, 18);
   const code = bundleWebApp(webDir, 'app.js');
   const ctx = {
     window: { location: { search: '' }, addEventListener() {}, sidecar: { fetch: async () => ({ ok: true, json: async () => ({}) }) } },
@@ -671,4 +672,71 @@ test('quota controller skips wake GET on onSilent when hidden or when backoff ti
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
   }
+});
+
+test('renderQuotaHtml displays floating_reset full weekly pool as pending start without countdown', () => {
+  const t = createTranslator('en');
+  const html = renderQuotaHtml({
+    data: {
+      pools: [{
+        id: 'gemini',
+        category: 'gemini',
+        remaining_fraction: 1,
+        limits: [{
+          kind: 'weekly',
+          remaining_fraction: 1,
+          reset_time: '2026-12-12T22:05:22.000Z',
+          floating_reset: true,
+        }],
+      }],
+      fetched_at: '2026-12-05T22:06:22.000Z',
+    },
+    historyData: null,
+    openKeys: new Set(),
+    t,
+    lang: 'en',
+  });
+  assert.ok(html.includes(t('resetPending')));
+  assert.ok(html.includes('data-reset=""'));
+});
+
+test('renderCleanupDialogHtml renders live conversations, disabled current conversation, orphan card, and default-off ledger purge', () => {
+  const t = createTranslator('en');
+  const html = renderCleanupDialogHtml({
+    loading: false,
+    error: '',
+    projectFilter: 'all',
+    selectedIds: new Set(['conv-old']),
+    includeAgyHub: true,
+    includeBackendSessions: true,
+    includeOrphanHubRuns: false,
+    purgeUsageLedger: false,
+    previewLoading: false,
+    confirming: false,
+    executing: false,
+    summary: {
+      conversations: [
+        { id: 'conv-cur', title: 'Active Chat', is_current: true, subagents: 0, agy_hub_runs: 0, total_bytes: 1024 },
+        { id: 'conv-old', title: 'Old Chat', is_current: false, subagents: 2, agy_hub_runs: 3, total_bytes: 20480 },
+      ],
+      orphans: {
+        count: 4,
+        protected_count: 0,
+        total_bytes: 40960,
+        backend_sessions_count: 2,
+        items: [{ run_id: 'r1', title: 'Orphan run', backend: 'codex', bytes: 40960, running: false }],
+      },
+    },
+    preview: {
+      ok: true,
+      conversations: { live_count: 1, protected_count: 0 },
+      agy_hub: { deletable_runs_count: 3, protected_runs_count: 0, backend_sessions_count: 1 },
+      total_freed_bytes: 20480,
+    },
+  }, { t, lang: 'en' });
+  assert.match(html, /data-cleanup-conv-id="conv-cur" disabled/);
+  assert.match(html, /data-cleanup-conv-id="conv-old" checked/);
+  assert.match(html, /data-cleanup-orphans/);
+  assert.match(html, /data-cleanup-opt="purgeUsageLedger">/);
+  assert.doesNotMatch(html, /data-cleanup-opt="purgeUsageLedger" checked/);
 });

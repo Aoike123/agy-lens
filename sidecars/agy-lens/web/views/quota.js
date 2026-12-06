@@ -65,7 +65,9 @@ export function dedupeModels(list) {
 
 export function poolLimits(p, lang = 'en') {
   if (!p || typeof p !== 'object') return [];
-  const raw = Array.isArray(p.limits) && p.limits.length ? p.limits : [{ remaining_fraction: p.remaining_fraction, reset_time: p.reset_time }];
+  const raw = Array.isArray(p.limits) && p.limits.length
+    ? p.limits
+    : [{ remaining_fraction: p.remaining_fraction, reset_time: p.reset_time, floating_reset: p.floating_reset }];
   return raw
     .filter((l) => l && typeof l === 'object')
     .map((l) => ({
@@ -73,6 +75,7 @@ export function poolLimits(p, lang = 'en') {
       inferred: !!l.inferred,
       f: fraction(l.remaining_fraction),
       reset_time: l.reset_time || null,
+      floating_reset: !!l.floating_reset,
       label: (lang === 'zh' ? l.label_zh : l.label) || l.label || '',
     }));
 }
@@ -961,14 +964,14 @@ export function limitHtml(l, single, t, lang, extraHtml = '') {
     return `<div class="limit free"><div class="limit-head"><span>${esc(t('unlimited'))}</span></div></div>`;
   }
   const f = l.f;
-  const pendingStart = !l.reset_time && f != null && f >= 1;
-  const resetTitle = l.reset_time
-    ? t('resetAt', fmtTime(l.reset_time, true, lang))
-    : (pendingStart ? t('resetPendingTip') : '');
+  const pendingStart = (!l.reset_time || Boolean(l.floating_reset)) && f != null && f >= 1;
+  const resetTitle = pendingStart
+    ? t('resetPendingTip')
+    : (l.reset_time ? t('resetAt', fmtTime(l.reset_time, true, lang)) : '');
   const resetStr = pendingStart ? t('resetPending') : resetText(l.reset_time, t, lang);
   return `<div class="limit ${levelOf(f)}">
     <div class="limit-head"><span${l.inferred ? ` title="${esc(t('inferred'))}"` : ''}>${esc(name)}${f != null ? ` · ${esc(t('used', pctText(1 - f)))}` : ''}</span>
-      <span class="num" data-reset="${esc(l.reset_time || '')}" title="${esc(resetTitle)}">${esc(resetStr)}</span></div>
+      <span class="num" data-reset="${pendingStart ? '' : esc(l.reset_time || '')}" title="${esc(resetTitle)}">${esc(resetStr)}</span></div>
     <div class="limit-body">${meterHtml(f, name)}<div class="limit-pct num">${pctText(f)}<span class="lbl">${esc(t('remaining'))}</span></div></div>
     ${extraHtml}
   </div>`;

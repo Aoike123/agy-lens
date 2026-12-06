@@ -78,7 +78,7 @@ export function isPoolPendingStart(pool) {
   return typeof wk.remaining_fraction === 'number'
     && Number.isFinite(wk.remaining_fraction)
     && wk.remaining_fraction >= 1 - 1e-6
-    && !wk.reset_time;
+    && (!wk.reset_time || Boolean(wk.floating_reset));
 }
 
 /**
@@ -90,7 +90,7 @@ export function isPoolActivelyRunning(pool, nowMs = Date.now()) {
   if (pool.kind === 'tab' || pool.category === 'tab') return false;
   const lims = Array.isArray(pool.limits) ? pool.limits : [];
   const wk = lims.find((l) => l && l.kind === 'weekly');
-  if (!wk || !wk.reset_time) return false;
+  if (!wk || wk.floating_reset || !wk.reset_time) return false;
   const resetMs = Date.parse(wk.reset_time);
   return Number.isFinite(resetMs) && resetMs > nowMs;
 }

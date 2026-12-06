@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.10.0] - 2026-12-06
+
+### Added
+
+- **History & `agy-hub` subagent cascade cleanup** (`sidecars/agy-lens/lib/cleanup.mjs`, `sidecars/agy-lens/main.mjs`, `sidecars/agy-lens/web/views/{cleanup,history}.js`, `sidecars/agy-lens/web/{app,i18n}.js`, `sidecars/agy-lens/web/styles.css`, `tests/cleanup.test.mjs`): added batch and per-session history cleanup backed by `/api/history/cleanup/{summary,preview,execute}`, deleting desktop conversations (with native subagent trees leaves-first) via `ConversationService/DeleteConversation` and CLI databases while protecting the active conversation and running chats, cascading into `plugin_data/agy-hub` with `history.jsonl.lock.d`-compatible ticket locking (skipping live/pending runs, cleaning `runs/`, `approvals/`, dead `browser-profiles/`, `conversation-cache.json`, orphan `agy-hub` runs, and unreferenced Codex/DSH backend session files), and keeping `vault/usage-ledger.json` statistics intact by default with an opt-in purge toggle.
+
+### Fixed
+
+- **Floating/sliding `reset_time` duplicate cycles & auto-wake detection** (`sidecars/agy-lens/lib/{quota,wake}.mjs`, `sidecars/agy-lens/web/views/quota.js`, `tests/{backend,frontend}-hardening.test.mjs`): collapsed unexpired zero-usage cycles whose `reset_time` slides forward before first consumption into a single `floating_reset` cycle (and self-healed previously persisted phantom cycles while preserving prior early-reset `ended_at` boundaries and genuinely expired zero-usage cycles), updated `isPoolPendingStart` / `isPoolActivelyRunning` so auto-wake recognizes confirmed floating-reset pools, and rendered floating-reset full weekly pools as pending-start without countdown drift.
+
 ## [2.9.2] - 2026-12-06
 
 ### Fixed

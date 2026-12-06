@@ -487,6 +487,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       store,
       openKeys,
       getTab: () => tab,
+      getConversationId: () => (window.sidecar && window.sidecar.conversationId) || conversationId,
       getQuotaData: () => (quota ? quota.loader.data : null),
       getT: () => t,
       getLang: () => lang,
@@ -567,6 +568,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (quota.loader.data || quota.loader.loading || quota.loader.error) quota.paint();
       if (history.loader.data || history.loader.loading || history.loader.error) history.paint();
       history.refreshShareCard();
+      history.refreshCleanup();
     }
 
     function autoRefreshActive() {
@@ -696,6 +698,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (e.target.closest('[data-hide-sub]')) { history.toggleHideSubagents(); return; }
       if (e.target.closest('#history-search-clear')) { history.setSearchQuery('', { clearInput: true }); return; }
       if (e.target.closest('[data-share-card]')) { history.openShareCard(); return; }
+      if (e.target.closest('[data-open-cleanup]')) { history.openCleanup(); return; }
+      const cleanConv = e.target.closest('[data-cleanup-conv]');
+      if (cleanConv) { history.openCleanup(cleanConv.dataset.cleanupConv); return; }
       if (e.target.closest('[data-sync-prices]')) { history.syncPricing(); return; }
 
       const modBtn = e.target.closest('[data-toggle-models]');

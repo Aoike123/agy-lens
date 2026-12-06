@@ -49,6 +49,7 @@ import {
   withSubtree,
 } from '../format.js';
 import { openShareCardModal, refreshShareCardModal } from './share-card.js';
+import { CLEANUP_ICON, openCleanupModal, refreshCleanupModal } from './cleanup.js';
 
 const HEAT_ALL_MIN_WEEKS = 26;
 const HEAT_ALL_MAX_WEEKS = 52;
@@ -364,7 +365,7 @@ function childListHtml(c, data, maxTok, ctx) {
   return rows ? `<ul class="conv-list conv-children">${rows}</ul>${note}` : note;
 }
 
-function convDetailHtml(c, data, { tree = false, maxTok = 0, openKeys, t, lang } = {}) {
+function convDetailHtml(c, data, { tree = false, maxTok = 0, openKeys, currentConversationId = '', t, lang } = {}) {
   const weeklyValueUsd = (data && data.weekly_value_usd) || null;
   const totalIn = num(c.input) + num(c.cache_read);
   const hit = totalIn > 0 ? `${(num(c.cache_read) / totalIn * 100).toFixed(0)}%` : '—';
@@ -414,8 +415,13 @@ function convDetailHtml(c, data, { tree = false, maxTok = 0, openKeys, t, lang }
     ? (() => {
       const key = `conv:${c.id}`;
       const filled = openKeys && openKeys.has(key);
-      return `<div class="conv-kids" data-children-of="${esc(c.id)}" data-max-tok="${maxTok}"${filled ? ' data-filled="1"' : ''}>${filled ? childListHtml(c, data, maxTok, { openKeys, t, lang }) : ''}</div>`;
+      return `<div class="conv-kids" data-children-of="${esc(c.id)}" data-max-tok="${maxTok}"${filled ? ' data-filled="1"' : ''}>${filled ? childListHtml(c, data, maxTok, { openKeys, currentConversationId, t, lang }) : ''}</div>`;
     })()
+    : '';
+  const delSlot = !c.archived && !c.placeholder && c.id && !c.parent_id
+    ? (currentConversationId && String(c.id) === String(currentConversationId)
+      ? `<div class="conv-del-row"><span class="dim">${esc(t('cleanupCurrentConvNote'))}</span></div>`
+      : `<div class="conv-del-row"><button type="button" class="conv-del-btn" data-cleanup-conv="${esc(c.id)}">${CLEANUP_ICON}<span>${esc(t('cleanupConvBtn'))}</span></button></div>`)
     : '';
   const mergedModels = mergeModels(c.by_model);
   const models = mergedModels.length
@@ -442,12 +448,13 @@ function convDetailHtml(c, data, { tree = false, maxTok = 0, openKeys, t, lang }
     ${treeRows}
     ${models}
     ${kidsSlot}
+    ${delSlot}
   </div>`;
 }
 
 // tree: show the conversation with all its subagents (totals) and let it
 // expand into its direct subagents; otherwise its own usage only.
-function convItemHtml(raw, i, maxTok, data, { tree = false, parentTitle = '', showSubBadge = false, hideProject = false, openKeys, t, lang } = {}) {
+function convItemHtml(raw, i, maxTok, data, { tree = false, parentTitle = '', showSubBadge = false, hideProject = false, openKeys, currentConversationId = '', t, lang } = {}) {
   const c = tree ? withSubtree(raw) : raw;
   const id = String(c.id || i);
   const key = `conv:${id}`;
@@ -491,11 +498,11 @@ function convItemHtml(raw, i, maxTok, data, { tree = false, parentTitle = '', sh
       <div class="conv-meta"><span class="ellipsis">${esc(subLeft)}</span><span class="num">${esc(rightBits.join(' · '))}</span></div>
       ${bar}
     </summary>
-    ${convDetailHtml(c, data, { tree, maxTok, openKeys, t, lang })}
+    ${convDetailHtml(c, data, { tree, maxTok, openKeys, currentConversationId, t, lang })}
   </details></li>`;
 }
 
-function projectItemHtml(proj, maxProjTok, data, { forceOpen = false, openKeys, t, lang } = {}) {
+function projectItemHtml(proj, maxProjTok, data, { forceOpen = false, openKeys, currentConversationId = '', t, lang } = {}) {
   const pKey = `proj:${proj.key}`;
   const isOpen = forceOpen || (openKeys && openKeys.has(pKey));
   const maxConvTok = Math.max(1, allTok(withSubtree(proj.convs[0])));
@@ -524,6 +531,7 @@ function projectItemHtml(proj, maxProjTok, data, { forceOpen = false, openKeys, 
     tree: true,
     hideProject: true,
     openKeys,
+    currentConversationId,
     t,
     lang,
   })).join('');
@@ -547,6 +555,7 @@ export function renderSessionsBodyHtml(data, {
   sessionsProject = 'all',
   sessionsLimit = CONV_VISIBLE,
   openKeys = new Set(),
+  currentConversationId = '',
   t = createTranslator('en'),
   lang = 'en',
 } = {}) {
@@ -592,6 +601,7 @@ export function renderSessionsBodyHtml(data, {
     const rows = projects.slice(0, sessionsLimit).map((p) => projectItemHtml(p, maxProjTok, data, {
       forceOpen: sessionsProject !== 'all',
       openKeys,
+      currentConversationId,
       t,
       lang,
     })).join('');
@@ -602,7 +612,7 @@ export function renderSessionsBodyHtml(data, {
 
   const maxTok = Math.max(1, allTok(withSubtree(filtered[0])));
   const hideProject = sessionsProject !== 'all';
-  const rows = filtered.slice(0, sessionsLimit).map((c, i) => convItemHtml(c, i, maxTok, data, { tree: true, hideProject, openKeys, t, lang })).join('');
+  const rows = filtered.slice(0, sessionsLimit).map((c, i) => convItemHtml(c, i, maxTok, data, { tree: true, hideProject, openKeys, currentConversationId, t, lang })).join('');
   const rest = filtered.length - sessionsLimit;
   const more = rest > 0 ? `<button type="button" class="quiet-btn" data-more-sessions>${CHEV}<span>${esc(t('moreConvs', Math.min(rest, CONV_VISIBLE * 2)))}</span></button>` : '';
   const summary = `<div class="summary num">${esc(t('summaryTree', fmtInt(filtered.length, lang), fmtInt(subs, lang), fmtTok(tok), fmtInt(calls, lang)))}</div>`;
@@ -635,6 +645,7 @@ export function renderListBodyHtml(data, {
   searchQuery = '',
   listLimit = CONV_VISIBLE,
   openKeys = new Set(),
+  currentConversationId = '',
   t = createTranslator('en'),
   lang = 'en',
 } = {}) {
@@ -656,7 +667,7 @@ export function renderListBodyHtml(data, {
     if (!filtered.length) {
       return `<p class="empty">${esc(all.length ? t('noMatches') : t('noConversations'))}</p>`;
     }
-    const rows = filtered.slice(0, listLimit).map((c, i) => convItemHtml(c, i, 0, data, { tree: false, hideProject, openKeys, t, lang })).join('');
+    const rows = filtered.slice(0, listLimit).map((c, i) => convItemHtml(c, i, 0, data, { tree: false, hideProject, openKeys, currentConversationId, t, lang })).join('');
     const rest = filtered.length - listLimit;
     const more = rest > 0 ? `<button type="button" class="quiet-btn" data-more-list>${CHEV}<span>${esc(t('moreConvs', Math.min(rest, CONV_VISIBLE * 2)))}</span></button>` : '';
     return summarizeConvs(filtered, t, lang) + `<ul class="conv-list">${rows}</ul>` + more;
@@ -680,6 +691,7 @@ export function renderListBodyHtml(data, {
         showSubBadge: true,
         hideProject,
         openKeys,
+        currentConversationId,
         t,
         lang,
       });
@@ -717,6 +729,7 @@ export function renderListBodyHtml(data, {
     showSubBadge: true,
     hideProject,
     openKeys,
+    currentConversationId,
     t,
     lang,
   })).join('');
@@ -730,6 +743,7 @@ export function createHistoryController({
   store,
   openKeys,
   getTab,
+  getConversationId = () => '',
   getQuotaData,
   getT,
   getLang,
@@ -792,7 +806,8 @@ export function createHistoryController({
       const on = k === historyView;
       return `<button class="seg-btn" type="button" role="tab" data-hview="${k}" aria-selected="${on}" tabindex="${on ? 0 : -1}">${esc(t('hviews')[k])}</button>`;
     }).join('');
-    return `<div class="seg" role="tablist" aria-label="${esc(t('hviewAria'))}">${btns}</div>`;
+    const cleanBtn = `<button type="button" class="cleanup-trigger-btn" data-open-cleanup title="${esc(t('cleanupBtnTip'))}">${CLEANUP_ICON}<span>${esc(t('cleanupBtn'))}</span></button>`;
+    return `<div class="hnav-row"><div class="seg" role="tablist" aria-label="${esc(t('hviewAria'))}">${btns}</div>${cleanBtn}</div>`;
   }
 
   function totalsHero(data) {
@@ -1049,6 +1064,7 @@ export function createHistoryController({
       sessionsProject,
       sessionsLimit,
       openKeys,
+      currentConversationId: getConversationId(),
       t: getT(),
       lang: getLang(),
     });
@@ -1097,6 +1113,7 @@ export function createHistoryController({
       searchQuery,
       listLimit,
       openKeys,
+      currentConversationId: getConversationId(),
       t: getT(),
       lang: getLang(),
     });
@@ -1393,6 +1410,25 @@ export function createHistoryController({
     refreshShareCardModal({ data: loader.data || {}, period, lang: getLang(), t: getT() });
   }
 
+  function openCleanup(convId = null) {
+    if (!postJson) return;
+    openCleanupModal({
+      initialConversationIds: convId ? [convId] : [],
+      currentConversationId: getConversationId(),
+      getJson,
+      postJson,
+      getT,
+      getLang,
+      onCleaned: () => {
+        loader.load({ refresh: true, silent: false });
+      },
+    });
+  }
+
+  function refreshCleanup() {
+    refreshCleanupModal();
+  }
+
   return {
     loader,
     paint,
@@ -1417,6 +1453,8 @@ export function createHistoryController({
     toggleModels,
     openShareCard,
     refreshShareCard,
+    openCleanup,
+    refreshCleanup,
     getSearchQuery: () => searchQuery,
   };
 }

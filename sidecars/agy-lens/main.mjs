@@ -17,6 +17,7 @@ import { readdir, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildModelCatalog, writeModelCatalog } from './lib/catalog.mjs';
+import { buildCleanupSummary, executeCleanup, previewCleanup, resolveAgyHubDataDir } from './lib/cleanup.mjs';
 import { buildReport, workspacePath } from './lib/context.mjs';
 import { defaultRoots, findLegacyHistoryCaches, findSubagentSources, scan as scanHistoryNative } from './lib/history.mjs';
 import { containedRealPath, defaultDataDir, defaultGeminiDir, fileStamp, hasNodeSqlite } from './lib/pb.mjs';
@@ -69,6 +70,7 @@ import {
 } from './lib/wake.mjs';
 
 export {
+  buildCleanupSummary,
   buildModelCatalog,
   buildWakePayload,
   bundleWebApp,
@@ -77,6 +79,7 @@ export {
   computeWebJsStamp,
   conversationRequest,
   detectInstallMode,
+  executeCleanup,
   extractZipEntries,
   inferLimit,
   installReleaseUpdate,
@@ -94,12 +97,14 @@ export {
   parseQuotaSummary,
   parseSha256Sums,
   pickCheapestWakeModel,
+  previewCleanup,
   rankWakeModels,
   readCurrentVersion,
   readUpdateMeta,
   reconcileWakeState,
   recordQuotaCycles,
   redact,
+  resolveAgyHubDataDir,
   setPoolAutoWake,
   wakePoolCycle,
 };
@@ -673,6 +678,80 @@ if (!truthy(process.env.CONTEXT_PANEL_NO_SERVER)) {
       return { error: 'failed', message: err.message };
     }
   }, 'GET');
+
+  let cleanupInFlight = null;
+
+  app.api('/api/history/cleanup/summary', async (data) => {
+    try {
+      const historyData = await history(false);
+      return buildCleanupSummary({
+        geminiDir: defaultGeminiDir(),
+        hubDataDir: resolveAgyHubDataDir(defaultGeminiDir()),
+        historyData,
+        currentConversationId: typeof data?.currentConversationId === 'string' ? data.currentConversationId.trim() : '',
+      });
+    } catch (err) {
+      return { ok: false, error: 'failed', message: err.message };
+    }
+  }, 'GET');
+
+  app.api('/api/history/cleanup/preview', async (data) => {
+    try {
+      const historyData = await history(false);
+      return previewCleanup({
+        geminiDir: defaultGeminiDir(),
+        hubDataDir: resolveAgyHubDataDir(defaultGeminiDir()),
+        historyData,
+        currentConversationId: typeof data?.currentConversationId === 'string' ? data.currentConversationId.trim() : '',
+        conversationIds: Array.isArray(data?.conversationIds) ? data.conversationIds : [],
+        includeAgyHub: data?.includeAgyHub === undefined ? true : truthy(data.includeAgyHub),
+        includeBackendSessions: data?.includeBackendSessions === undefined ? true : truthy(data.includeBackendSessions),
+        includeOrphanHubRuns: truthy(data?.includeOrphanHubRuns),
+        orphanRunIds: Array.isArray(data?.orphanRunIds) ? data.orphanRunIds : null,
+        purgeUsageLedger: truthy(data?.purgeUsageLedger),
+      });
+    } catch (err) {
+      return { ok: false, error: 'failed', message: err.message };
+    }
+  }, 'POST');
+
+  app.api('/api/history/cleanup/execute', async (data) => {
+    if (cleanupInFlight) {
+      return { ok: false, error: 'in_flight', message: 'Cleanup already in progress' };
+    }
+    cleanupInFlight = (async () => {
+      try {
+        const historyData = await history(false);
+        const res = await executeCleanup({
+          geminiDir: defaultGeminiDir(),
+          hubDataDir: resolveAgyHubDataDir(defaultGeminiDir()),
+          historyData,
+          cachePath: HISTORY_CACHE_PATH,
+          vaultPath: USAGE_LEDGER_PATH,
+          currentConversationId: typeof data?.currentConversationId === 'string' ? data.currentConversationId.trim() : '',
+          conversationIds: Array.isArray(data?.conversationIds) ? data.conversationIds : [],
+          includeAgyHub: data?.includeAgyHub === undefined ? true : truthy(data.includeAgyHub),
+          includeBackendSessions: data?.includeBackendSessions === undefined ? true : truthy(data.includeBackendSessions),
+          includeOrphanHubRuns: truthy(data?.includeOrphanHubRuns),
+          orphanRunIds: Array.isArray(data?.orphanRunIds) ? data.orphanRunIds : null,
+          purgeUsageLedger: truthy(data?.purgeUsageLedger),
+        });
+        historyCache = null;
+        for (const id of res.deleted_conversations || []) {
+          const prefix = `${id}\0`;
+          for (const slots of [reportCache, reportGenerations, reportInFlight]) {
+            for (const key of slots.keys()) if (key.startsWith(prefix)) slots.delete(key);
+          }
+        }
+        return res;
+      } catch (err) {
+        return { ok: false, error: 'failed', message: err.message };
+      } finally {
+        cleanupInFlight = null;
+      }
+    })();
+    return cleanupInFlight;
+  }, 'POST');
 
   app.api('/api/pricing', async (data) => {
     try {
