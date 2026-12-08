@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { bundleWebApp } from '../sidecars/agy-lens/lib/web-bundle.mjs';
 import { getJson, makeLoader, postJson } from '../sidecars/agy-lens/web/format.js';
 import { createTranslator, normalizeLang } from '../sidecars/agy-lens/web/i18n.js';
-import { renderCleanupViewHtml } from '../sidecars/agy-lens/web/views/cleanup.js';
+import { createCleanupController, renderCleanupViewHtml } from '../sidecars/agy-lens/web/views/cleanup.js';
 import { createOverviewController } from '../sidecars/agy-lens/web/views/overview.js';
 import { createQuotaController, renderQuotaHtml } from '../sidecars/agy-lens/web/views/quota.js';
 import { CLASS_STAGES } from '../sidecars/agy-lens/web/views/share-game.js';
@@ -753,4 +753,173 @@ test('renderCleanupViewHtml renders search, sort, presets, project chips, custom
   assert.ok(!html.includes('<img src=x onerror=alert(1)>'));
   assert.ok(!html.includes('<b>two</b>'));
   assert.ok(!html.includes('<script>run</script>'));
+});
+
+test('cleanup controller updates selection, summary, and dock in place without rebuilding #cleanup-body', async () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = [];
+  globalThis.setTimeout = (fn, ms) => {
+    const id = { fn, ms, cleared: false };
+    timers.push(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (id && typeof id === 'object') id.cleared = true;
+  };
+
+  try {
+    const listeners = new Map();
+    let bodyHtml = '';
+    let bodyInnerHtmlWrites = 0;
+    const bodyEl = {
+      get innerHTML() { return bodyHtml; },
+      set innerHTML(v) { bodyHtml = v; bodyInnerHtmlWrites += 1; },
+    };
+    const summaryEl = { textContent: '', hidden: true };
+    const dockEl = { innerHTML: '' };
+    const noticeEl = { innerHTML: '', hidden: true };
+
+    const makeClassList = () => {
+      const set = new Set();
+      return {
+        toggle(cls, force) {
+          if (force === undefined) {
+            if (set.has(cls)) { set.delete(cls); return false; }
+            set.add(cls); return true;
+          }
+          if (force) set.add(cls);
+          else set.delete(cls);
+          return Boolean(force);
+        },
+        contains: (cls) => set.has(cls),
+      };
+    };
+
+    const items = new Map();
+    const checkboxes = new Map();
+    for (const id of ['c1', 'c2']) {
+      const item = { classList: makeClassList() };
+      const chk = {
+        checked: false,
+        disabled: false,
+        matches: (sel) => sel === '[data-cleanup-conv-id]',
+        getAttribute: (attr) => (attr === 'data-cleanup-conv-id' ? id : null),
+        closest: (sel) => (sel === '.cleanup-item' ? item : null),
+      };
+      items.set(id, item);
+      checkboxes.set(id, chk);
+    }
+
+    let mounted = false;
+    const pane = {
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      querySelector(sel) {
+        if (!mounted) return null;
+        if (sel === '#cleanup-body') return bodyEl;
+        if (sel === '#cleanup-summary') return summaryEl;
+        if (sel === '#cleanup-dock') return dockEl;
+        if (sel === '#cleanup-notice') return noticeEl;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (!mounted) return [];
+        if (sel === '[data-cleanup-conv-id]') return Array.from(checkboxes.values());
+        return [];
+      },
+    };
+
+    const previewReqs = [];
+    const ctrl = createCleanupController({
+      pane,
+      openKeys: new Set(),
+      getHistoryView: () => 'cleanup',
+      getConversationId: () => 'cur-0',
+      getJson: async () => ({
+        ok: true,
+        conversations: [
+          { id: 'c1', title: 'One', source: 'desktop', is_current: false, total_bytes: 1024, last_at: '2026-12-01T00:00:00Z' },
+          { id: 'c2', title: 'Two', source: 'desktop', is_current: false, total_bytes: 2048, last_at: '2026-12-02T00:00:00Z' },
+        ],
+        orphans: { count: 0, protected_count: 0, total_bytes: 0, items: [] },
+      }),
+      postJson: (_path, body) => new Promise((resolveFn) => previewReqs.push({ body, resolveFn })),
+      getT: () => createTranslator('en'),
+      getLang: () => 'en',
+      keepScroll: (fn) => fn(),
+      onNeedFullPaint: () => {
+        ctrl.renderHtml();
+        mounted = true;
+      },
+    });
+
+    ctrl.ensureLoaded();
+    await new Promise((r) => origSetTimeout(r, 0));
+    assert.equal(mounted, true);
+
+    const change = listeners.get('change');
+    assert.equal(typeof change, 'function');
+
+    // Click #1: check c1 -> updates row, summary, dock in place with 0 #cleanup-body.innerHTML writes
+    checkboxes.get('c1').checked = true;
+    change({ target: checkboxes.get('c1') });
+    assert.equal(bodyInnerHtmlWrites, 0);
+    assert.equal(items.get('c1').classList.contains('is-selected'), true);
+    assert.match(summaryEl.textContent, /1 selected/);
+    assert.match(dockEl.innerHTML, /Calculating/);
+
+    // Fire debounced preview #1
+    const t1 = timers.find((x) => !x.cleared);
+    assert.ok(t1);
+    t1.fn();
+    assert.equal(previewReqs.length, 1);
+    assert.deepEqual(previewReqs[0].body.conversationIds, ['c1']);
+
+    // Click #2 while preview #1 is still in flight: check c2
+    checkboxes.get('c2').checked = true;
+    change({ target: checkboxes.get('c2') });
+    assert.equal(bodyInnerHtmlWrites, 0);
+    assert.equal(items.get('c2').classList.contains('is-selected'), true);
+    assert.match(summaryEl.textContent, /2 selected/);
+
+    // Resolve stale preview #1 -> must be ignored
+    previewReqs[0].resolveFn({
+      ok: true,
+      conversations: { live_count: 1, protected_count: 0 },
+      agy_hub: { deletable_runs_count: 0, protected_runs_count: 0, backend_sessions_count: 0 },
+      total_freed_bytes: 1024,
+    });
+    await Promise.resolve();
+    assert.match(dockEl.innerHTML, /Calculating/);
+
+    // Fire debounced preview #2 and resolve it
+    const t2 = timers.slice(1).find((x) => !x.cleared);
+    assert.ok(t2);
+    t2.fn();
+    assert.equal(previewReqs.length, 2);
+    assert.deepEqual(previewReqs[1].body.conversationIds, ['c1', 'c2']);
+    previewReqs[1].resolveFn({
+      ok: true,
+      conversations: { live_count: 2, protected_count: 0 },
+      agy_hub: { deletable_runs_count: 0, protected_runs_count: 0, backend_sessions_count: 0 },
+      total_freed_bytes: 3072,
+    });
+    await Promise.resolve();
+    assert.equal(bodyInnerHtmlWrites, 0);
+    assert.match(dockEl.innerHTML, /3\.0 KB/);
+
+    // Uncheck both items -> clears preview immediately with 0 #cleanup-body.innerHTML writes
+    checkboxes.get('c1').checked = false;
+    change({ target: checkboxes.get('c1') });
+    checkboxes.get('c2').checked = false;
+    change({ target: checkboxes.get('c2') });
+    assert.equal(bodyInnerHtmlWrites, 0);
+    assert.equal(items.get('c1').classList.contains('is-selected'), false);
+    assert.equal(items.get('c2').classList.contains('is-selected'), false);
+    assert.doesNotMatch(summaryEl.textContent, /selected/);
+    assert.match(dockEl.innerHTML, /Select conversations/);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });

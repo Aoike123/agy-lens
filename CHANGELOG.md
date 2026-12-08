@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.10.2] - 2026-12-08
+
+### Fixed
+
+- **Cleanup item selection flicker** (`sidecars/agy-lens/web/views/cleanup.js`, `sidecars/agy-lens/web/styles.css`, `tests/frontend-hardening.test.mjs`): switched cleanup selection, preset, option-switch, notice, confirmation, and preview updates from full `#cleanup-body.innerHTML` teardowns to targeted in-place DOM updates (`#cleanup-notice`, `#cleanup-summary`, `#cleanup-dock`, row `.is-selected`, and switch attributes) while incrementing `previewSeq` on reschedule to discard stale in-flight previews; scoped `.chk:not(:checked):not(:disabled):hover` so hovering a checked checkbox no longer overrides `.chk:checked` accent styling, and added a frontend hardening regression test verifying zero `#cleanup-body.innerHTML` rewrites across selection toggles and concurrent previews.
+
 ## [2.10.1] - 2026-12-06
 
 ### Changed
@@ -311,6 +317,9 @@ Original **Context Usage** panel by Dimitrios Ioannidis
 - Context window and model name from the app's live model catalog, with a built-in fallback table.
 - Zero tokens per refresh; conversation databases opened read-only.
 
+[2.10.2]: https://github.com/Aoike123/agy-lens/releases/tag/v2.10.2
+[2.10.1]: https://github.com/Aoike123/agy-lens/releases/tag/v2.10.1
+[2.10.0]: https://github.com/Aoike123/agy-lens/releases/tag/v2.10.0
 [2.9.2]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.2
 [2.9.1]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.1
 [2.9.0]: https://github.com/Aoike123/agy-lens/releases/tag/v2.9.0

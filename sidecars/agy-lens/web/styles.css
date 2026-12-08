@@ -180,7 +180,7 @@ footer { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line);
 @media (prefers-reduced-motion: reduce) {
   .spin, .icon-btn.busy svg { animation: none; }
   .icon-btn.busy { opacity: .55; }
-  .chev, .cy-overview, .cy-drill, .cbar, .sbar, .sbar-fill, .switch-track, .switch-track::after, .chk, .cleanup-row { transition: none; }
+  .chev, .cy-overview, .cy-drill, .cbar, .sbar, .sbar-fill, .switch-track, .switch-track::after, .chk, .cleanup-item, .cleanup-row { transition: none; }
   button:active { transform: none; }
 }
 details > summary { list-style: none; cursor: pointer; }
@@ -1175,7 +1175,7 @@ summary.spd-row:hover .chev { color: var(--fg); }
   background: transparent; cursor: pointer;
   transition: background-color .15s var(--ease), border-color .15s var(--ease);
 }
-.chk:hover:not(:disabled) { border-color: var(--fg); background: var(--raise); }
+.chk:not(:checked):not(:disabled):hover { border-color: var(--fg); background: var(--raise); }
 .chk:checked { background: var(--accent); border-color: var(--accent); }
 .chk:checked::after {
   content: ""; position: absolute; left: 4px; top: 1.5px;
@@ -1249,7 +1249,8 @@ summary.spd-row:hover .chev { color: var(--fg); }
 .cleanup-orphan-more .mini { margin-top: 6px; max-height: 160px; overflow-y: auto; }
 
 .cleanup-list { margin-top: 8px; }
-.cleanup-item.is-selected { background: color-mix(in srgb, var(--accent) 8%, transparent); border-radius: 6px; }
+.cleanup-item { border-radius: 6px; transition: background-color .15s var(--ease); }
+.cleanup-item.is-selected { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .cleanup-item.is-current { opacity: .65; }
 .cleanup-row {
   display: block; padding: 10px 4px; cursor: pointer;

@@ -128,6 +128,105 @@ function optionSwitchRowHtml({ key, label, sub, checked, disabled }) {
   </div>`;
 }
 
+function renderCleanupNoticeHtml(state, { t = createTranslator('en'), lang = 'en' } = {}) {
+  if (!state.result) return '';
+  const r = state.result;
+  const dismissBtn = `<button type="button" class="update-dismiss" data-cleanup-dismiss-result aria-label="${esc(t('cleanupDismiss'))}" title="${esc(t('cleanupDismiss'))}">${CLOSE_ICON}</button>`;
+  if (!r.ok) {
+    return `<div class="cleanup-notice err" role="status"><div class="cleanup-notice-copy"><div>${esc(r.message || r.error || t('requestFailed'))}</div></div>${dismissBtn}</div>`;
+  }
+  const skipped = (r.skipped_conversations?.length || 0) + (r.skipped_hub_runs?.length || 0);
+  const failed = r.failed_conversations?.length || 0;
+  const msg = t(
+    'cleanupDoneLine',
+    fmtInt(r.deleted_conversations?.length || 0, lang),
+    fmtInt(r.deleted_hub_runs?.length || 0, lang),
+    fmtInt(r.deleted_backend_sessions?.length || 0, lang),
+    fmtBytes(r.freed_bytes || 0),
+  );
+  const extra = [];
+  if (skipped > 0) extra.push(t('cleanupDoneSkipped', fmtInt(skipped, lang)));
+  if (failed > 0) extra.push(t('cleanupDoneFailed', fmtInt(failed, lang), r.failed_conversations[0]?.message || ''));
+  return `<div class="cleanup-notice ${failed > 0 ? 'warn' : 'ok'}" role="status">
+        <div class="cleanup-notice-copy"><div>${esc(msg)}</div>${extra.length ? `<div class="cleanup-notice-sub">${esc(extra.join(' · '))}</div>` : ''}</div>
+        ${dismissBtn}
+      </div>`;
+}
+
+function formatCleanupSummaryText(state, { t = createTranslator('en'), lang = 'en' } = {}, filteredOverride = null) {
+  const summary = state.summary || { conversations: [], orphans: { count: 0, protected_count: 0, total_bytes: 0, items: [] } };
+  let filtered = filteredOverride;
+  if (!filtered) {
+    const projOpts = projectOptionsFromSummary(summary, t);
+    const projFilter = projOpts.some((p) => p.key === state.projectFilter) ? state.projectFilter : 'all';
+    const activeState = projFilter === state.projectFilter ? state : { ...state, projectFilter: 'all' };
+    filtered = filterAndSortConversations(activeState);
+  }
+  if (!filtered.length) return '';
+
+  const selectedSet = state.selectedIds instanceof Set ? state.selectedIds : new Set();
+  let totalBytes = 0;
+  let totalHubRuns = 0;
+  let visibleSelectedCount = 0;
+  for (const c of filtered) {
+    totalBytes += num(c.total_bytes);
+    totalHubRuns += num(c.agy_hub_runs);
+    if (!c.is_current && selectedSet.has(c.id)) visibleSelectedCount += 1;
+  }
+
+  const orphans = summary.orphans || { count: 0, protected_count: 0, total_bytes: 0, items: [] };
+  const totalSelectedCount = selectedSet.size + (state.includeOrphanHubRuns && orphans.count > 0 ? 1 : 0);
+  const summaryBits = [t('cleanupSummaryLine', fmtInt(filtered.length, lang), fmtBytes(totalBytes), fmtInt(totalHubRuns, lang))];
+  if (visibleSelectedCount > 0 || totalSelectedCount > 0) {
+    summaryBits.push(t('cleanupSummarySelected', fmtInt(selectedSet.size + (state.includeOrphanHubRuns && orphans.count > 0 ? orphans.count : 0), lang)));
+  }
+  return summaryBits.join(' · ');
+}
+
+function renderCleanupDockInnerHtml(state, { t = createTranslator('en'), lang = 'en' } = {}) {
+  const summary = state.summary || { conversations: [], orphans: { count: 0, protected_count: 0, total_bytes: 0, items: [] } };
+  const orphans = summary.orphans || { count: 0, protected_count: 0, total_bytes: 0, items: [] };
+  const selectedSet = state.selectedIds instanceof Set ? state.selectedIds : new Set();
+  const hasSelection = selectedSet.size > 0 || (state.includeOrphanHubRuns && orphans.count > 0);
+  const pv = state.preview;
+  let dockNote = `<span class="cleanup-dock-msg dim">${esc(t('cleanupSelectHint'))}</span>`;
+  let freedLabel = '';
+  if (hasSelection) {
+    if (state.previewLoading) {
+      dockNote = `<span class="cleanup-dock-msg dim"><span class="spin"></span>${esc(t('cleanupPreviewing'))}</span>`;
+    } else if (pv && pv.ok) {
+      const convCount = num(pv.conversations && pv.conversations.live_count);
+      const hubCount = num(pv.agy_hub && pv.agy_hub.deletable_runs_count);
+      const sessCount = num(pv.agy_hub && pv.agy_hub.backend_sessions_count);
+      const skipCount = num(pv.conversations && pv.conversations.protected_count) + num(pv.agy_hub && pv.agy_hub.protected_runs_count);
+      freedLabel = fmtBytes(pv.total_freed_bytes);
+      const line = t('cleanupPreviewCompact', fmtInt(convCount, lang), fmtInt(hubCount, lang), fmtInt(sessCount, lang), freedLabel);
+      const skipNote = skipCount > 0 ? `<div class="cleanup-skip-note">${esc(t('cleanupPreviewProtected', fmtInt(skipCount, lang)))}</div>` : '';
+      dockNote = `<div class="cleanup-dock-msg num"><div>${esc(line)}</div>${skipNote}</div>`;
+    }
+  }
+
+  let dockActs;
+  if (state.confirming) {
+    dockActs = `<div class="cleanup-dock-acts">
+      <span class="cleanup-confirm-ask">${esc(t('cleanupConfirmAsk'))}</span>
+      <button type="button" data-cleanup-cancel-confirm${state.executing ? ' disabled' : ''}>${esc(t('cleanupCancel'))}</button>
+      <button type="button" class="cleanup-danger-btn" data-cleanup-confirm-exec${state.executing ? ' disabled' : ''}>${state.executing ? `<span class="spin"></span>${esc(t('cleanupExecuting'))}` : esc(t('cleanupConfirmExecute'))}</button>
+    </div>`;
+  } else {
+    const clearBtn = hasSelection
+      ? `<button type="button" class="fchip" data-cleanup-preset="none"${state.executing ? ' disabled' : ''}>${esc(t('cleanupPresetNone'))}</button>`
+      : '';
+    const runText = freedLabel ? t('cleanupRunBtnWithSize', freedLabel) : t('cleanupRunBtn');
+    dockActs = `<div class="cleanup-dock-acts">
+      ${clearBtn}
+      <button type="button" class="cleanup-danger-btn" data-cleanup-start-confirm${!hasSelection || state.previewLoading || state.executing ? ' disabled' : ''}>${esc(runText)}</button>
+    </div>`;
+  }
+
+  return `${dockNote}${dockActs}`;
+}
+
 export function renderCleanupBodyHtml(state, { openKeys = new Set(), t = createTranslator('en'), lang = 'en' } = {}) {
   const summary = state.summary || { conversations: [], orphans: { count: 0, protected_count: 0, total_bytes: 0, items: [] } };
   const allConvs = Array.isArray(summary.conversations) ? summary.conversations : [];
@@ -193,54 +292,15 @@ export function renderCleanupBodyHtml(state, { openKeys = new Set(), t = createT
     </div>
   </details>`;
 
-  let noticeHtml = '';
-  if (state.result) {
-    const r = state.result;
-    const dismissBtn = `<button type="button" class="update-dismiss" data-cleanup-dismiss-result aria-label="${esc(t('cleanupDismiss'))}" title="${esc(t('cleanupDismiss'))}">${CLOSE_ICON}</button>`;
-    if (!r.ok) {
-      noticeHtml = `<div class="cleanup-notice err" role="status"><div class="cleanup-notice-copy"><div>${esc(r.message || r.error || t('requestFailed'))}</div></div>${dismissBtn}</div>`;
-    } else {
-      const skipped = (r.skipped_conversations?.length || 0) + (r.skipped_hub_runs?.length || 0);
-      const failed = r.failed_conversations?.length || 0;
-      const msg = t(
-        'cleanupDoneLine',
-        fmtInt(r.deleted_conversations?.length || 0, lang),
-        fmtInt(r.deleted_hub_runs?.length || 0, lang),
-        fmtInt(r.deleted_backend_sessions?.length || 0, lang),
-        fmtBytes(r.freed_bytes || 0),
-      );
-      const extra = [];
-      if (skipped > 0) extra.push(t('cleanupDoneSkipped', fmtInt(skipped, lang)));
-      if (failed > 0) extra.push(t('cleanupDoneFailed', fmtInt(failed, lang), r.failed_conversations[0]?.message || ''));
-      noticeHtml = `<div class="cleanup-notice ${failed > 0 ? 'warn' : 'ok'}" role="status">
-        <div class="cleanup-notice-copy"><div>${esc(msg)}</div>${extra.length ? `<div class="cleanup-notice-sub">${esc(extra.join(' · '))}</div>` : ''}</div>
-        ${dismissBtn}
-      </div>`;
-    }
-  }
+  const noticeInner = renderCleanupNoticeHtml(state, { t, lang });
+  const noticeHtml = `<div id="cleanup-notice"${noticeInner ? '' : ' hidden'}>${noticeInner}</div>`;
 
   const filtered = filterAndSortConversations(activeState);
   const selectedSet = state.selectedIds instanceof Set ? state.selectedIds : new Set();
   const limit = Math.max(DEFAULT_LIMIT, num(state.limit) || DEFAULT_LIMIT);
-
-  let totalBytes = 0;
-  let totalHubRuns = 0;
-  let visibleSelectedCount = 0;
-  for (const c of filtered) {
-    totalBytes += num(c.total_bytes);
-    totalHubRuns += num(c.agy_hub_runs);
-    if (!c.is_current && selectedSet.has(c.id)) visibleSelectedCount += 1;
-  }
-
   const orphans = summary.orphans || { count: 0, protected_count: 0, total_bytes: 0, items: [] };
-  const totalSelectedCount = selectedSet.size + (state.includeOrphanHubRuns && orphans.count > 0 ? 1 : 0);
-  const summaryBits = [t('cleanupSummaryLine', fmtInt(filtered.length, lang), fmtBytes(totalBytes), fmtInt(totalHubRuns, lang))];
-  if (visibleSelectedCount > 0 || totalSelectedCount > 0) {
-    summaryBits.push(t('cleanupSummarySelected', fmtInt(selectedSet.size + (state.includeOrphanHubRuns && orphans.count > 0 ? orphans.count : 0), lang)));
-  }
-  const summaryLine = filtered.length
-    ? `<div class="summary num">${esc(summaryBits.join(' · '))}</div>`
-    : '';
+  const summaryText = formatCleanupSummaryText(activeState, { t, lang }, filtered);
+  const summaryLine = `<div id="cleanup-summary" class="summary num"${summaryText ? '' : ' hidden'}>${esc(summaryText)}</div>`;
 
   let orphanHtml = '';
   if (orphans.count > 0 || orphans.protected_count > 0) {
@@ -301,44 +361,7 @@ export function renderCleanupBodyHtml(state, { openKeys = new Set(), t = createT
     listHtml = `<ul class="conv-list cleanup-list">${rows}</ul>${more}`;
   }
 
-  const hasSelection = selectedSet.size > 0 || (state.includeOrphanHubRuns && orphans.count > 0);
-  const pv = state.preview;
-  let dockNote = `<span class="cleanup-dock-msg dim">${esc(t('cleanupSelectHint'))}</span>`;
-  let freedLabel = '';
-  if (hasSelection) {
-    if (state.previewLoading) {
-      dockNote = `<span class="cleanup-dock-msg dim"><span class="spin"></span>${esc(t('cleanupPreviewing'))}</span>`;
-    } else if (pv && pv.ok) {
-      const convCount = num(pv.conversations && pv.conversations.live_count);
-      const hubCount = num(pv.agy_hub && pv.agy_hub.deletable_runs_count);
-      const sessCount = num(pv.agy_hub && pv.agy_hub.backend_sessions_count);
-      const skipCount = num(pv.conversations && pv.conversations.protected_count) + num(pv.agy_hub && pv.agy_hub.protected_runs_count);
-      freedLabel = fmtBytes(pv.total_freed_bytes);
-      const line = t('cleanupPreviewCompact', fmtInt(convCount, lang), fmtInt(hubCount, lang), fmtInt(sessCount, lang), freedLabel);
-      const skipNote = skipCount > 0 ? `<div class="cleanup-skip-note">${esc(t('cleanupPreviewProtected', fmtInt(skipCount, lang)))}</div>` : '';
-      dockNote = `<div class="cleanup-dock-msg num"><div>${esc(line)}</div>${skipNote}</div>`;
-    }
-  }
-
-  let dockActs;
-  if (state.confirming) {
-    dockActs = `<div class="cleanup-dock-acts">
-      <span class="cleanup-confirm-ask">${esc(t('cleanupConfirmAsk'))}</span>
-      <button type="button" data-cleanup-cancel-confirm${state.executing ? ' disabled' : ''}>${esc(t('cleanupCancel'))}</button>
-      <button type="button" class="cleanup-danger-btn" data-cleanup-confirm-exec${state.executing ? ' disabled' : ''}>${state.executing ? `<span class="spin"></span>${esc(t('cleanupExecuting'))}` : esc(t('cleanupConfirmExecute'))}</button>
-    </div>`;
-  } else {
-    const clearBtn = hasSelection
-      ? `<button type="button" class="fchip" data-cleanup-preset="none"${state.executing ? ' disabled' : ''}>${esc(t('cleanupPresetNone'))}</button>`
-      : '';
-    const runText = freedLabel ? t('cleanupRunBtnWithSize', freedLabel) : t('cleanupRunBtn');
-    dockActs = `<div class="cleanup-dock-acts">
-      ${clearBtn}
-      <button type="button" class="cleanup-danger-btn" data-cleanup-start-confirm${!hasSelection || state.previewLoading || state.executing ? ' disabled' : ''}>${esc(runText)}</button>
-    </div>`;
-  }
-
-  const dock = `<div class="cleanup-dock">${dockNote}${dockActs}</div>`;
+  const dock = `<div id="cleanup-dock" class="cleanup-dock">${renderCleanupDockInnerHtml(state, { t, lang })}</div>`;
   return `${filterRow1}${filterRow2}${projBar}${optsHtml}${noticeHtml}${summaryLine}${orphanHtml}${listHtml}${dock}`;
 }
 
@@ -420,6 +443,119 @@ export function createCleanupController({
     if (clr) clr.hidden = !state.searchQuery;
   }
 
+  function hasActiveSelection() {
+    const orphansCount = state.summary?.orphans?.count || 0;
+    return state.selectedIds.size > 0 || (state.includeOrphanHubRuns && orphansCount > 0);
+  }
+
+  function syncNotice() {
+    const el = pane && pane.querySelector ? pane.querySelector('#cleanup-notice') : null;
+    if (!el) return false;
+    const html = renderCleanupNoticeHtml(state, { t: getT(), lang: getLang() });
+    el.innerHTML = html;
+    el.hidden = !html;
+    return true;
+  }
+
+  function syncSummary() {
+    const el = pane && pane.querySelector ? pane.querySelector('#cleanup-summary') : null;
+    if (!el) return false;
+    const text = formatCleanupSummaryText(state, { t: getT(), lang: getLang() });
+    el.textContent = text;
+    el.hidden = !text;
+    return true;
+  }
+
+  function syncDock() {
+    const el = pane && pane.querySelector ? pane.querySelector('#cleanup-dock') : null;
+    if (!el) return false;
+    keepScroll(() => {
+      el.innerHTML = renderCleanupDockInnerHtml(state, { t: getT(), lang: getLang() });
+    });
+    return true;
+  }
+
+  function syncOptions() {
+    const opts = pane && pane.querySelector ? pane.querySelector('.cleanup-opts') : null;
+    if (!opts) return;
+    const valEl = opts.querySelector ? opts.querySelector('.cleanup-opts-val') : null;
+    if (valEl) valEl.textContent = optionsSummaryText(state, getT());
+    const backendDisabled = state.executing || (!state.includeAgyHub && !state.includeOrphanHubRuns);
+    if (opts.querySelectorAll) {
+      opts.querySelectorAll('[data-cleanup-opt]').forEach((btn) => {
+        const key = btn.getAttribute('data-cleanup-opt');
+        if (!key || !Object.hasOwn(state, key)) return;
+        const disabled = key === 'includeBackendSessions' ? backendDisabled : Boolean(state.executing);
+        btn.setAttribute('aria-checked', String(Boolean(state[key])));
+        btn.disabled = disabled;
+        const row = btn.closest ? btn.closest('.cleanup-opt-row') : null;
+        if (row && row.classList) row.classList.toggle('is-disabled', disabled);
+      });
+    }
+  }
+
+  function syncPresets() {
+    if (!pane || !pane.querySelectorAll) return;
+    const presetSet = new Set(PRESET_KEYS.map(([k]) => k));
+    pane.querySelectorAll('[data-cleanup-preset]').forEach((btn) => {
+      const key = btn.getAttribute('data-cleanup-preset');
+      if (key && presetSet.has(key)) {
+        btn.setAttribute('aria-pressed', String(state.activePreset === key));
+      }
+    });
+  }
+
+  function syncSelectionRows({ targetCheckbox = null } = {}) {
+    if (targetCheckbox) {
+      const id = targetCheckbox.getAttribute ? targetCheckbox.getAttribute('data-cleanup-conv-id') : '';
+      const item = targetCheckbox.closest ? targetCheckbox.closest('.cleanup-item') : null;
+      if (item && item.classList && id) {
+        item.classList.toggle('is-selected', state.selectedIds.has(id));
+      }
+      return;
+    }
+    if (!pane) return;
+    if (pane.querySelectorAll) {
+      pane.querySelectorAll('[data-cleanup-conv-id]').forEach((chk) => {
+        const id = chk.getAttribute('data-cleanup-conv-id');
+        if (!id) return;
+        const checked = state.selectedIds.has(id) && !chk.disabled;
+        chk.checked = checked;
+        const item = chk.closest ? chk.closest('.cleanup-item') : null;
+        if (item && item.classList) item.classList.toggle('is-selected', checked);
+      });
+    }
+    const orphanChk = pane.querySelector ? pane.querySelector('[data-cleanup-orphans]') : null;
+    if (orphanChk) orphanChk.checked = Boolean(state.includeOrphanHubRuns);
+  }
+
+  function syncPreviewSlots() {
+    if (getHistoryView() !== 'cleanup') return;
+    const dockOk = syncDock();
+    syncNotice();
+    if (!dockOk && pane && pane.querySelector && pane.querySelector('#cleanup-body')) {
+      updateBody();
+    }
+  }
+
+  function syncSelectionUi({ targetCheckbox = null, includeOptions = false } = {}) {
+    if (getHistoryView() !== 'cleanup') return;
+    const body = pane && pane.querySelector ? pane.querySelector('#cleanup-body') : null;
+    if (!body) {
+      refreshView();
+      return;
+    }
+    syncSelectionRows({ targetCheckbox });
+    syncPresets();
+    if (includeOptions) syncOptions();
+    const summaryOk = syncSummary();
+    const dockOk = syncDock();
+    syncNotice();
+    if (!summaryOk || !dockOk) {
+      updateBody();
+    }
+  }
+
   function ensureSelectionVisible(convId) {
     if (!convId || !state.summary) return;
     const filtered = filterAndSortConversations(state);
@@ -433,19 +569,19 @@ export function createCleanupController({
     if (getHistoryView() !== 'cleanup' && state.selectedIds.size === 0 && !state.includeOrphanHubRuns) {
       return;
     }
-    const orphansCount = state.summary?.orphans?.count || 0;
-    const hasSelection = state.selectedIds.size > 0 || (state.includeOrphanHubRuns && orphansCount > 0);
-    if (!hasSelection) {
+    if (!hasActiveSelection()) {
       previewSeq += 1;
       state.preview = null;
       state.previewLoading = false;
-      updateBody();
+      syncPreviewSlots();
       return;
     }
     if (!postJson) return;
     const seq = ++previewSeq;
-    state.previewLoading = true;
-    updateBody();
+    if (!state.previewLoading) {
+      state.previewLoading = true;
+      syncPreviewSlots();
+    }
     try {
       const res = await postJson('/api/history/cleanup/preview', {
         currentConversationId: getConversationId(),
@@ -464,19 +600,36 @@ export function createCleanupController({
     } finally {
       if (seq === previewSeq) {
         state.previewLoading = false;
-        updateBody();
+        syncPreviewSlots();
       }
     }
   }
 
-  function schedulePreview() {
+  function schedulePreview({ targetCheckbox = null, includeOptions = false } = {}) {
     state.confirming = false;
     state.result = null;
-    if (previewTimer) clearTimeout(previewTimer);
-    previewTimer = setTimeout(() => {
+    if (previewTimer) {
+      clearTimeout(previewTimer);
       previewTimer = null;
-      runPreview();
-    }, 100);
+    }
+    previewSeq += 1;
+    if (!hasActiveSelection()) {
+      state.preview = null;
+      state.previewLoading = false;
+      syncSelectionUi({ targetCheckbox, includeOptions });
+      return;
+    }
+    if (postJson) {
+      state.preview = null;
+      state.previewLoading = true;
+      syncSelectionUi({ targetCheckbox, includeOptions });
+      previewTimer = setTimeout(() => {
+        previewTimer = null;
+        runPreview();
+      }, 100);
+      return;
+    }
+    syncSelectionUi({ targetCheckbox, includeOptions });
   }
 
   async function loadSummary({ force = false, silent = false } = {}) {
@@ -580,8 +733,7 @@ export function createCleanupController({
         if (Number.isFinite(ts) && ts < cutoff) state.selectedIds.add(c.id);
       }
     }
-    updateBody();
-    schedulePreview();
+    schedulePreview({ includeOptions: preset === 'none' });
   }
 
   async function executeNow() {
@@ -654,15 +806,13 @@ export function createCleanupController({
           if (tEl.checked) state.selectedIds.add(id);
           else state.selectedIds.delete(id);
           state.activePreset = '';
-          updateBody();
-          schedulePreview();
+          schedulePreview({ targetCheckbox: tEl });
         }
         return;
       }
       if (tEl.matches('[data-cleanup-orphans]')) {
         state.includeOrphanHubRuns = Boolean(tEl.checked);
-        updateBody();
-        schedulePreview();
+        schedulePreview({ includeOptions: true });
       }
     });
 
@@ -720,8 +870,7 @@ export function createCleanupController({
         const key = optBtn.getAttribute('data-cleanup-opt');
         if (key && Object.hasOwn(state, key) && typeof state[key] === 'boolean') {
           state[key] = !state[key];
-          updateBody();
-          schedulePreview();
+          schedulePreview({ includeOptions: true });
         }
         return;
       }
@@ -734,19 +883,19 @@ export function createCleanupController({
 
       if (target.closest('[data-cleanup-dismiss-result]')) {
         state.result = null;
-        updateBody();
+        if (!syncNotice()) updateBody();
         return;
       }
 
       if (target.closest('[data-cleanup-start-confirm]')) {
         state.confirming = true;
-        updateBody();
+        if (!syncDock()) updateBody();
         return;
       }
 
       if (target.closest('[data-cleanup-cancel-confirm]')) {
         state.confirming = false;
-        updateBody();
+        if (!syncDock()) updateBody();
         return;
       }
 
